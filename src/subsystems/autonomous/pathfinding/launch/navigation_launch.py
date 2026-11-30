@@ -20,6 +20,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch_ros.actions import ComposableNodeContainer
 from launch_ros.actions import LoadComposableNodes
 from launch_ros.actions import Node
 from launch_ros.descriptions import ComposableNode, ParameterFile
@@ -193,6 +194,17 @@ def generate_launch_description():
         ]
     )
 
+    # LoadComposableNodes needs a container to load into. Start one when
+    # composition is enabled, otherwise the composable nodes have no target.
+    container = ComposableNodeContainer(
+        name=container_name,
+        namespace=namespace,
+        package='rclcpp_components',
+        executable='component_container_isolated',
+        output='screen',
+        condition=IfCondition(use_composition),
+    )
+
     load_composable_nodes = LoadComposableNodes(
         condition=IfCondition(use_composition),
         target_container=container_name_full,
@@ -266,6 +278,7 @@ def generate_launch_description():
     ld.add_action(declare_use_respawn_cmd)
     ld.add_action(declare_log_level_cmd)
     # Add the actions to launch all of the navigation nodes
+    ld.add_action(container)
     ld.add_action(load_nodes)
     ld.add_action(load_composable_nodes)
 

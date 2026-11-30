@@ -1,10 +1,48 @@
 # Rovers ROS
 
-ROS 2 workspace for the RIT SPEX rover (Scorpio). Runs on the Nvidia Jetson Orin Nano.
+ROS 2 workspace for the RIT SPEX rover (Scorpio). Runs on the Nvidia Jetson
+Orin Nano.
+
+## Workspace layout
+
+```text
+src/
+  communications/      transports and protocol: real xbee/can_comms links,
+                       simulated xbee_udp/can_udp links, basestation nodes
+  constants/           shared CAN/protocol constants (cross-cutting leaf)
+  custom_interfaces/   shared ROS message definitions (cross-cutting leaf)
+  main/                real-rover composition root
+  subsystems/          hardware and capability subsystems:
+    arm/               arm control and drivers
+    autonomous/        navigation, SLAM, pathfinding
+                       (also hosts the vendored joy_tester and
+                       pointcloud_to_laserscan tools)
+    inverse_kinematics/ arm inverse kinematics
+    sensors/           camera and GPS drivers
+    chassis/           drivebase node
+    status_led/        status LED heartbeat
+```
+
+The tree deliberately mixes four organizing axes because no single one fits
+every package:
+
+- **By capability** — `subsystems/autonomous/`, `subsystems/sensors/`,
+  `communications/`.
+- **By hardware subsystem** — `subsystems/arm/`, `subsystems/chassis/`,
+  `subsystems/status_led/`.
+- **By deployment target** — `main/` (real rover) versus the simulation
+  packages, which are added in a later commit.
+- **By provenance** — vendored packages (`joy_tester`,
+  `pointcloud_to_laserscan`) and the `lib/rovers-protocol` submodule.
+
+For a primer on the ROS 2 runtime graph, node lifecycle, QoS, and adding a
+new node, see [`ROS2_EXPLAINED.md`](ROS2_EXPLAINED.md).
 
 ## Shared Protocol Submodule
 
-This repository depends on the shared protocol package (`rovers-protocol`) for encoding/decoding messages from the basestation. The same protocol repo is used by both this repo and `rovers-basestation`.
+This repository depends on the shared protocol package (`rovers-protocol`)
+for encoding/decoding messages from the basestation. The same protocol repo
+is used by both this repo and `rovers-basestation`.
 
 ```bash
 # Clone with submodule
@@ -18,14 +56,20 @@ Expected submodule location: `lib/rovers-protocol/`
 
 ### How it works
 
-The basestation sends controller data over XBee radio as compact bit-packed bytes. The `basestation_node` decodes them using `MessageEncoder` from the shared protocol and publishes the values as ROS topics. The `telemetry_uplink_node` collects rover telemetry from ROS topics, encodes them using the same protocol, and sends them back to the basestation over UDP.
+The basestation sends controller data over XBee radio as compact bit-packed
+bytes. The `basestation_node` decodes them using `MessageEncoder` from the
+shared protocol and publishes the values as ROS topics. The
+`telemetry_uplink_node` collects rover telemetry from ROS topics, encodes
+them using the same protocol, and publishes the packets on
+`/XBEE/MESSAGES/TX`; `xbee_node` (real rover) or `xbee_udp_node`
+(simulation) owns the radio or socket transport and sends them.
 
 ```
                         XBee Radio
   ┌───────────────┐   ───────────────> ┌─────────────────┐
   │ BASESTATION   │   controller data  │  ROVER (ROS 2)  │
   │ (Raspberry Pi)│  <───────────────  │  (this repo)    │
-  │               │   telemetry (UDP)  │                 │
+  │               │  telemetry (XBee)  │                 │
   └───────────────┘                    └─────────────────┘
 ```
 
@@ -34,60 +78,94 @@ The basestation sends controller data over XBee radio as compact bit-packed byte
 | Node | File | Purpose |
 |------|------|---------|
 | `basestation_node` | `src/communications/basestation/basestation/basestation_node.py` | Decodes XBee messages → ROS topics |
-| `telemetry_uplink_node` | `src/communications/basestation/basestation/telemetry_uplink_node.py` | Encodes rover telemetry and sends it to the basestation via UDP |
+| `telemetry_uplink_node` | `src/communications/basestation/basestation/telemetry_uplink_node.py` | Encodes rover telemetry and publishes it on `/XBEE/MESSAGES/TX` for the XBee transport |
 
-### Protocol Trace Debugging
 
-You can enable real-time hex-level protocol tracing to verify that the rover is correctly encoding/decoding messages. This is useful for confirming bit-packed message IDs and field values match what the basestation expects.
 
-To enable tracing, pass the `protocol_trace:=1` argument:
+### Protocol trace debugging
+
+Set `protocol_trace:=1` to print every protocol message at hex level. This
+verifies that the rover encodes and decodes the same bit-packed IDs and
+field values the basestation expects.
 
 ```bash
-# In simulation
-ros2 launch main simulation_launch.xml protocol_trace:=1
-
 # On hardware (SSH in and run)
 ros2 launch main main_launch.xml protocol_trace:=1
 ```
 
-When enabled, the `basestation_node` and `telemetry_uplink_node` will print hex traces like:
-- `[protocol rx] <ID:0x02> data:0200ff...` (Xbox control message)
-- `[protocol tx] <ID:0xF1> data:f1045a...` (Telemetry message)
+`basestation_node` and `telemetry_uplink_node` then log one line per
+message, for example:
 
----
+```text
+[protocol rx] id=0x02 name=xbox payload={'AXIS_LY': 100, 'AXIS_RY': 100, ...} bytes=02 00 ff ...
+[protocol tx] id=0xF1 name=arm_encoders payload={'arm_base_position': 0, ...} bytes=f1 04 5a ...
+```
+
+`rx` lines are basestation messages decoded on the rover; `tx` lines are
+telemetry frames encoded for the basestation.
 
 ## Building
 
-Make sure you have ROS 2 (Humble) installed, then:
+ROS 2 Humble is required. From the workspace root:
 
 ```bash
-colcon build
+colcon build --symlink-install
 source source.sh
 ```
 
-## Running
+Or do both with:
 
 ```bash
-# Launch the full system
-ros2 launch main main_launch.xml
-
-# Launch the simulator
-ros2 launch main simulation_launch.xml
+source source.sh --build
 ```
 
-## Connection
+`--symlink-install` is what the helper script uses; it keeps Python package
+files live-linked so source edits do not require a rebuild. `source.sh`
+reports the overlay and the last build time.
 
-SSH to the rover:
+## Running
+
+### Real rover
+
+```bash
+ros2 launch main main_launch.xml
+```
+
+Or source and launch in one step:
+
+```bash
+source source.sh --run
+```
+
+This starts the real transports (`can_comms`, `xbee`), `basestation_node`,
+`telemetry_uplink_node`, `chassis`, `arm`, `inverse_kinematics`,
+`master_node`, and `status_led`. It expects the CAN interface and the XBee
+radio to be attached; `xbee_node` logs a warning and keeps running if the
+radio is missing, but `can_comms` cannot open `can0` without it.
+
+## E-STOP re-arm
+
+The rover boots with `/ESTOP` latched and latches again if the basestation
+heartbeat stops for about one second. Restoring the link is not enough: the
+operator must press **Enter** on the basestation keyboard while heartbeats
+are live. Enter clears only the heartbeat latch; a Teensy hardware E-STOP
+stays latched until the master node restarts.
+
+While the heartbeat latch is active the arm's OpenCAN joints keep torque and
+hold their measured pose, so the arm does not fall; the CAN transport does not
+send their disable defaults.
+
+## Connecting to the rover
+
 ```bash
 ssh rovers@129.21.91.140
 # Password: rovers
 ```
 
 Then:
+
 ```bash
 cd ~/ros/rovers-ros
 source source.sh
 ros2 launch main main_launch.xml
 ```
-
-After you see "starting xbee..." enter the password `rovers`.
