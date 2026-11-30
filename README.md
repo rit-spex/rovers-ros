@@ -101,6 +101,9 @@ verifies that the rover encodes and decodes the same bit-packed IDs and
 field values the basestation expects.
 
 ```bash
+# In simulation
+ros2 launch rover_simulation simulation_launch.xml protocol_trace:=1
+
 # On hardware (SSH in and run)
 ros2 launch main main_launch.xml protocol_trace:=1
 ```
@@ -115,6 +118,10 @@ message, for example:
 
 `rx` lines are basestation messages decoded on the rover; `tx` lines are
 telemetry frames encoded for the basestation.
+
+`simulation_launch.xml` forwards the argument to `ROVER_PROTOCOL_TRACE`;
+`scripts/sim.sh` does not pass it, so re-launch the rover stack with
+`protocol_trace:=1` when you need a trace.
 
 ## Building
 
@@ -184,10 +191,11 @@ The configuration argument selects the simulated build and is remembered in
 `src/simulation/README.md` for the simulated drive and arm bridges.
 
 To launch the **real** rover stack automatically at boot, install the systemd
-unit (it runs `main_launch.xml`):
+unit (it runs `main_launch.xml`, not the simulation):
 
 ```bash
 ./scripts/autoboot/install.sh     # enable at boot
+./scripts/autoboot/install.sh --maker-faire   # also run the simulated Teensy
 ./scripts/autoboot/uninstall.sh   # disable and remove
 ```
 
@@ -206,19 +214,6 @@ While the heartbeat latch is active the arm's OpenCAN joints keep torque and
 hold their measured pose, so the arm does not fall; the CAN transport does not
 send their disable defaults.
 
-## CAN permissions
-
-`can_comms` configures `can0` at startup with `ip link set`, which normally
-requires root. Install the one-time rule:
-
-```bash
-./scripts/can/install.sh
-```
-
-This writes `/etc/sudoers.d/rovers-can` allowing only
-`ip link set can0 ...` for the invoking user. `reset_can.zsh` then uses
-`sudo -n`, so autoboot never blocks on a password prompt.
-
 ## Connecting to the rover
 
 ```bash
@@ -233,3 +228,16 @@ cd ~/ros/rovers-ros
 source scripts/source.sh
 ros2 launch main main_launch.xml
 ```
+
+`can_comms` resets the `can0` interface when it starts. Install the narrow
+passwordless sudo rule once so neither manual launches nor autoboot prompt for
+a password:
+
+```bash
+./scripts/can/install.sh
+```
+
+It only allows `ip link set can0 ...`, not general root access.
+
+If autoboot is installed, the real rover stack is already running after boot;
+launching it again starts duplicate nodes.
