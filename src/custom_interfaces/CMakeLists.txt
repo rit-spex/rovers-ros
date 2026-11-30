@@ -17,6 +17,9 @@ set(msg_files
     "msg/CanFD.msg"
     "msg/UDPPacket.msg"
     "msg/ArmWrist.msg"
+    "msg/Pose.msg"
+    "msg/Velocity.msg"
+    "msg/SpaceMouseAxes.msg"
 )
 rosidl_generate_interfaces(${PROJECT_NAME}
   ${msg_files}
