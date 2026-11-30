@@ -8,11 +8,12 @@ Orin Nano.
 ```text
 src/
   communications/      transports and protocol: real xbee/can_comms links,
-                       simulated xbee_udp/can_udp links, basestation nodes
+                       basestation nodes
   constants/           shared CAN/protocol constants (cross-cutting leaf)
   custom_interfaces/   shared ROS message definitions (cross-cutting leaf)
   main/                real-rover composition root
-  simulation/          Gazebo assets, bridges, GUI plugin, and RViz view
+  simulation/          Gazebo assets, bridges, GUI plugin, RViz view, and
+                       the simulated can_udp/xbee_udp transports
   subsystems/          hardware and capability subsystems:
     arm/               arm control and drivers
     autonomous/        navigation, SLAM, pathfinding
@@ -36,9 +37,10 @@ every package:
 - **By provenance** — vendored packages (`joy_tester`,
   `pointcloud_to_laserscan`) and the `lib/rovers-protocol` submodule.
 
-`simulation/` means *Gazebo-specific*. `can_udp` and `xbee_udp` are
-simulation-only transports and currently stay under `communications/` until
-the transport move lands. `main/launch/main_launch.xml` and
+`simulation/` means *Gazebo-specific* or *simulation-only*. For example,
+`can_udp` and `xbee_udp` substitute real transports and are used only by
+the simulated stack, so they live under `simulation/` next to the Gazebo
+packages. `main/launch/main_launch.xml` and
 `simulation/rover_simulation/launch/simulation_launch.xml` are parallel
 composition roots: they select real versus simulated transports while
 sharing the same subsystem nodes.
