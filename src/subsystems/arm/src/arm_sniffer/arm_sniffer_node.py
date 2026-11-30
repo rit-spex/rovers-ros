@@ -1,26 +1,316 @@
-#!/usr/bin/env python3
+"""Debug sniffer for the implemented arm joint and state topics.
+
+This node is intentionally not part of the launch files: it is noisy,
+read-only, and only useful while debugging.  Run it explicitly with::
+
+    ros2 run arm arm_sniffer_node
+
+Every second it prints one compact snapshot: a state block and a joint table.
+Pass ``-p joint_log_path:=/path/to/joints.csv`` to also stream every control
+cycle's measured and commanded joint angles to a CSV file.
+"""
+
+import math
+import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
+from std_msgs.msg import (
+    Bool,
+    Float32,
+    Int8,
+    UInt8,
+    UInt8MultiArray,
+)
+
+from helpers.arm_constants import (
+    ACTION_ACTIVE_TOPIC,
+    ARM_CONTROL_SOURCE_TOPIC,
+    ARM_ENABLED_TOPIC,
+    ARM_JOINT_NAMES,
+    ARM_JOINTS,
+    ARM_LIMIT_MODE_TOPIC,
+    ARM_LOCKED_JOINTS_TOPIC,
+    ARM_PLANAR_TOPIC,
+    ARM_READY_TOPIC,
+    DT,
+    ESTOP_TOPIC,
+    JOINT_CURRENT_TOPICS,
+    JOINT_TARGET_TOPICS,
+    SNIFFER_PERIOD_SEC,
+    ArmControlSource,
+    ArmLimitMode,
+)
+
+JOINT_LOG_FIELDS = (
+    "elapsed_s", "wall_time", "ready", "limit_mode", "locked", "active",
+    *(f"cur_{name}" for name in ARM_JOINTS),
+    *(f"tgt_{name}" for name in ARM_JOINTS),
+)
 
 
-class ArmSniffer(Node):
+def format_angle(value):
+    """Format one angle [rad] in degrees, or a waiting marker."""
+    if value is None:
+        return "waiting"
+    if math.isnan(value):
+        return "nan"
+    return f"{math.degrees(value):8.2f}"
 
-    def __init__(self):
-        super().__init__("arm_sniffer")
+
+def format_locked_joints(indices, names):
+    """Expand a list of joint indices into a comma-separated list of names."""
+    if indices is None:
+        return "waiting"
+    selected = [
+        names[index] for index in indices if 0 <= index < len(names)]
+    return ", ".join(selected) if selected else "none"
+
+
+class ArmSnifferNode(Node):
+    """Read-only node that prints arm angles and controller state."""
+
+    def __init__(self, **kwargs):
+        """Subscribe to every arm debug topic and start the print timer."""
+        super().__init__("arm_sniffer_node", **kwargs)
+
+        self.__current = [None] * len(ARM_JOINTS)
+        self.__target = [None] * len(ARM_JOINTS)
+        self.__arm_enabled = None
+        self.__estop = None
+        self.__ready = None
+        self.__control_source = None
+        self.__limit_mode = None
+        self.__locked_joints = None
+        self.__planar = None
+        self.__active = None
+
+        # Optional per-cycle joint log.  Empty path keeps file logging off.
+        self.declare_parameter("joint_log_path", "")
+        self.__log_path = self.get_parameter(
+            "joint_log_path").get_parameter_value().string_value
+        self.__log = None
+        self.__log_started = time.monotonic()
+        if self.__log_path:
+            self.__log = open(self.__log_path, "w", buffering=1)
+            self.__log.write(",".join(JOINT_LOG_FIELDS) + "\n")
+            self.get_logger().info(
+                f"Logging joint data to {self.__log_path}")
+
+        for index, joint in enumerate(ARM_JOINTS):
+            self.create_subscription(
+                Float32,
+                JOINT_CURRENT_TOPICS[joint],
+                self.__make_angle_callback(self.__current, index),
+                10,
+            )
+            self.create_subscription(
+                Float32,
+                JOINT_TARGET_TOPICS[joint],
+                self.__make_angle_callback(self.__target, index),
+                10,
+            )
+
+        self.create_subscription(
+            Bool, ARM_ENABLED_TOPIC, self.__on_enabled_received, 10)
+        self.create_subscription(
+            Bool, ESTOP_TOPIC, self.__on_estop_received, 10)
+        self.create_subscription(
+            Bool, ARM_READY_TOPIC, self.__on_ready_received, 10)
+        self.create_subscription(
+            UInt8,
+            ARM_CONTROL_SOURCE_TOPIC,
+            self.__on_control_source_received,
+            10,
+        )
+        self.create_subscription(
+            UInt8, ARM_LIMIT_MODE_TOPIC, self.__on_limit_mode_received, 10)
+        self.create_subscription(
+            UInt8MultiArray,
+            ARM_LOCKED_JOINTS_TOPIC,
+            self.__on_locked_received,
+            10,
+        )
+        self.create_subscription(
+            Bool, ARM_PLANAR_TOPIC, self.__on_planar_received, 10)
+        self.create_subscription(
+            Int8, ACTION_ACTIVE_TOPIC, self.__on_active_received, 10)
+
+        self.create_timer(SNIFFER_PERIOD_SEC, self.__print_report)
+        if self.__log is not None:
+            self.create_timer(DT, self.__log_joints)
+
+    # ------------------------------------------------------------------
+    # Subscription callbacks
+    # ------------------------------------------------------------------
+
+    def __make_angle_callback(self, store, index):
+        """Build a callback that stores one joint angle [rad]."""
+        def callback(msg: Float32):
+            """Store one measured or commanded joint angle."""
+            store[index] = float(msg.data)
+        return callback
+
+    def __on_enabled_received(self, msg: Bool):
+        """Track the global master's arm enable level."""
+        self.__arm_enabled = bool(msg.data)
+
+    def __on_estop_received(self, msg: Bool):
+        """Track the E-stop level."""
+        self.__estop = bool(msg.data)
+
+    def __on_ready_received(self, msg: Bool):
+        """Track the master's arm-wide readiness level."""
+        self.__ready = bool(msg.data)
+
+    def __on_control_source_received(self, msg: UInt8):
+        """Track the current arm control source."""
+        try:
+            self.__control_source = ArmControlSource(int(msg.data))
+        except ValueError:
+            self.__control_source = None
+
+    def __on_limit_mode_received(self, msg: UInt8):
+        """Track the active limit mode."""
+        try:
+            self.__limit_mode = ArmLimitMode(int(msg.data))
+        except ValueError:
+            self.__limit_mode = None
+
+    def __on_locked_received(self, msg: UInt8MultiArray):
+        """Track the list of locked joint indices."""
+        self.__locked_joints = [int(index) for index in msg.data]
+
+    def __on_planar_received(self, msg: Bool):
+        """Track the planar modifier state."""
+        self.__planar = bool(msg.data)
+
+    def __on_active_received(self, msg: Int8):
+        """Track the action driver's active action value."""
+        self.__active = int(msg.data)
+
+    # ------------------------------------------------------------------
+    # Joint log
+    # ------------------------------------------------------------------
+
+    def __log_joints(self):
+        """Write one CSV line of measured and commanded joint data."""
+        if self.__log is None:
+            return
+
+        def angle(value):
+            if value is None or math.isnan(value):
+                return ""
+            return f"{math.degrees(value):.4f}"
+
+        locked = "|".join(
+            str(index) for index in (self.__locked_joints or []))
+        fields = [
+            f"{time.monotonic() - self.__log_started:.3f}",
+            f"{time.time():.3f}",
+            "" if self.__ready is None else str(int(self.__ready)),
+            "" if self.__limit_mode is None else str(int(self.__limit_mode)),
+            locked,
+            "" if self.__active is None else str(int(self.__active)),
+        ]
+        fields += [angle(value) for value in self.__current]
+        fields += [angle(value) for value in self.__target]
+        self.__log.write(",".join(fields) + "\n")
+
+    # ------------------------------------------------------------------
+    # Reporting
+    # ------------------------------------------------------------------
+
+    def __print_report(self):
+        """Print one column-aligned snapshot of the arm debug state."""
+        left_rows = [
+            ("enabled", self.__format_bool(self.__arm_enabled)),
+            ("e-stop", self.__format_bool(self.__estop)),
+            ("ready", self.__format_bool(self.__ready)),
+            ("control", self.__format_control_source()),
+        ]
+        right_rows = [
+            ("limit", self.__format_limit_mode()),
+            ("locked", format_locked_joints(
+                self.__locked_joints, ARM_JOINT_NAMES)),
+            ("planar", self.__format_bool(self.__planar)),
+        ]
+
+        left_cells = [
+            f"{label:<8}: {value}" for label, value in left_rows]
+        left_width = max(len(cell) for cell in left_cells) + 2
+
+        lines = []
+        for index, (left_cell, (right_label, right_value)) in enumerate(
+                zip(left_cells, right_rows)):
+            prefix = "ARM   " if index == 0 else "      "
+            lines.append(
+                f"{prefix}{left_cell:<{left_width}}"
+                f"{right_label:<7}: {right_value}")
+
+        lines.append(
+            f"      {'joint':<12} {'cur(deg)':>8} "
+            f"{'tgt(deg)':>8} {'dlt(deg)':>8}")
+
+        for index, joint in enumerate(ARM_JOINTS):
+            current = self.__current[index]
+            target = self.__target[index]
+            delta = (
+                target - current
+                if current is not None and target is not None
+                else None
+            )
+            lines.append(
+                f"      {joint:<12} {format_angle(current):>8} "
+                f"{format_angle(target):>8} {format_angle(delta):>8}"
+            )
+
+        self.get_logger().info("\n".join(lines))
+
+    def __format_bool(self, value):
+        """Format a tri-state Bool as text."""
+        if value is None:
+            return "waiting"
+        return "True" if value else "False"
+
+    def __format_control_source(self):
+        """Format the current control source name."""
+        if self.__control_source is None:
+            return "waiting"
+        return self.__control_source.name
+
+    def __format_limit_mode(self):
+        """Format the active limit mode name."""
+        if self.__limit_mode is None:
+            return "waiting"
+        return self.__limit_mode.name
+
+    def destroy_node(self):
+        """Close the optional joint log before shutting the node down."""
+        if self.__log is not None:
+            try:
+                self.__log.flush()
+                self.__log.close()
+            except Exception:
+                pass
+            self.__log = None
+        return super().destroy_node()
 
     def run(self):
-        self.get_logger().info("arm_sniffer shell running")
+        """Spin the node until it is shut down."""
+        self.get_logger().info("Arm sniffer started")
         rclpy.spin(self)
+        self.get_logger().info("Arm sniffer stopped")
 
 
 def main():
+    """Run the arm sniffer node."""
     rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
     node = None
     try:
-        node = ArmSniffer()
+        node = ArmSnifferNode()
         node.run()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
