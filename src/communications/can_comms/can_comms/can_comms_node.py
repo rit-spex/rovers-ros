@@ -1,6 +1,8 @@
 import os
 import can
 import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from custom_interfaces.msg import CanFD, Can
@@ -171,9 +173,20 @@ class JETSON_LISTENER(can.Listener):
 
 
 def main():
-    rclpy.init()
-    can = CAN()
-    can.run()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
+    can = None
+    try:
+        can = CAN()
+        can.run()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if can is not None:
+            try:
+                can.destroy_node()
+            except Exception:
+                pass
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

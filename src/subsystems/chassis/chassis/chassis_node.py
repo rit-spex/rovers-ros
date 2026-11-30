@@ -5,6 +5,8 @@ from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES, Subsys
 from constants.can_encoding import TeensyCommunication
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from custom_interfaces.msg import Can
@@ -83,9 +85,20 @@ class Chassis(Node):
 
 
 def main():
-    rclpy.init()
-    chassis = Chassis()
-    chassis.run()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
+    chassis = None
+    try:
+        chassis = Chassis()
+        chassis.run()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if chassis is not None:
+            try:
+                chassis.destroy_node()
+            except Exception:
+                pass
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

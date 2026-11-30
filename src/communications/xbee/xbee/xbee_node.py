@@ -1,5 +1,6 @@
 import rclpy
 from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from std_msgs.msg import UInt8MultiArray
@@ -109,15 +110,22 @@ class Xbee(Node):
 
 
 def main() -> None:
-    rclpy.init()
-    xbee = Xbee()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
+    node = None
     try:
-        xbee.run()
+        node = Xbee()
+        node.run()
+        # Spin inside the try so Ctrl-C/SIGINT reach the handler below.
+        rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
-    except Exception as exc:
-        xbee.get_logger().error(f"xbee node failed: {exc}")
-    rclpy.spin(xbee)
+    finally:
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

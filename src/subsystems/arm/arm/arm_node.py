@@ -13,6 +13,8 @@ from custom_interfaces.msg import ArmWrist
 
 from numpy import uint8, int32
 import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.subscription import Subscription
@@ -779,6 +781,21 @@ class Arm(Node):
 
 
 def main():
-    rclpy.init()
-    arm = Arm()
-    arm.run()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
+    arm = None
+    try:
+        arm = Arm()
+        arm.run()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if arm is not None:
+            try:
+                arm.destroy_node()
+            except Exception:
+                pass
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
