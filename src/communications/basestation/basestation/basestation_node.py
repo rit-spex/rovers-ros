@@ -17,11 +17,14 @@ from std_msgs.msg import (
     Bool,
     Float32,
     Int16,
+    String,
     UInt8,
     UInt8MultiArray,
     UInt16,
     UInt32,
 )
+
+from custom_interfaces.msg import SpaceMouseAxes
 
 XBEE_QOS = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
 TELEOP_QOS = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -37,6 +40,89 @@ ALWAYS_PUBLISH_MESSAGES = TELEOP_MESSAGES | {"operator"}
 REENABLE_PROTOCOL_MESSAGE = "operator"
 REENABLE_TOPIC_NAMESPACE = "REENABLE"
 
+# Arm key actions arrive as per-action press states.  The physical key map
+# lives on the basestation; this bridge only translates semantic action
+# names into the commands the rover's master and action driver consume.
+ARM_STATE_JUST_PRESSED = 1
+ARM_STATE_HELD = 2
+ARM_STATE_JUST_RELEASED = 3
+
+# Every operator action: arm_state signal -> rover command.
+ARM_STATE_COMMANDS = {
+    "flip": "flip",
+    "zenith": "zenith",
+    "rest": "toggle_resting",
+    "home": "home",
+    "position_drive": "position_drive",
+    "joint_drive": "joint_drive",
+    "pnp_normal": "pnp_normal",
+    "toggle_planar": "toggle_planar",
+    "guide_orientation": "guide_orientation",
+    "toggle_position_lock": "toggle_position_lock",
+    "toggle_orientation_lock": "toggle_orientation_lock",
+    "toggle_joint_lock_0": "toggle_joint_lock:0",
+    "toggle_joint_lock_1": "toggle_joint_lock:1",
+    "toggle_joint_lock_2": "toggle_joint_lock:2",
+    "toggle_joint_lock_3": "toggle_joint_lock:3",
+    "toggle_joint_lock_4": "toggle_joint_lock:4",
+    "home_joint_0": "home_joint:0",
+    "home_joint_1": "home_joint:1",
+    "home_joint_2": "home_joint:2",
+    "home_joint_3": "home_joint:3",
+    "home_joint_4": "home_joint:4",
+    "gripper_up": "gripper_up",
+    "gripper_down": "gripper_down",
+    "solenoid_strike": "fire_solenoid",
+}
+
+# Actions that repeat while the key is held.
+ARM_STATE_HELD_COMMANDS = {
+    "home": "home",
+    "home_joint_0": "home_joint:0",
+    "home_joint_1": "home_joint:1",
+    "home_joint_2": "home_joint:2",
+    "home_joint_3": "home_joint:3",
+    "home_joint_4": "home_joint:4",
+    "gripper_up": "gripper_up",
+    "gripper_down": "gripper_down",
+}
+
+# Hold-to-run actions get an explicit key-up event so the rover stops as
+# soon as the operator lets go instead of relying on a deadman timeout.
+# Resting stays a toggle: releasing its key must not undo the mode or
+# interrupt the collapse/restore sequence.
+ARM_STATE_RELEASE_COMMANDS = {
+    "flip": "flip_release",
+    "zenith": "zenith_release",
+    "home": "home_release",
+    "home_joint_0": "home_release",
+    "home_joint_1": "home_release",
+    "home_joint_2": "home_release",
+    "home_joint_3": "home_release",
+    "home_joint_4": "home_release",
+}
+
+
+def _format_arm_command_keys() -> str:
+    """Return the multi-line key readout shown at startup."""
+    lines = ["Arm command keys:"]
+    for signal, command in ARM_STATE_COMMANDS.items():
+        trigger = "held" if signal in ARM_STATE_HELD_COMMANDS else "press"
+        lines.append(f"  {signal:<24} -> {command} ({trigger})")
+    return "\n".join(lines)
+
+
+def arm_command_for(signal, press_state):
+    """Return the rover command for one arm-state signal edge, or None."""
+    if press_state == ARM_STATE_JUST_PRESSED:
+        return (ARM_STATE_COMMANDS.get(signal)
+                or ARM_STATE_HELD_COMMANDS.get(signal))
+    if press_state == ARM_STATE_HELD:
+        return ARM_STATE_HELD_COMMANDS.get(signal)
+    if press_state == ARM_STATE_JUST_RELEASED:
+        return ARM_STATE_RELEASE_COMMANDS.get(signal)
+    return None
+
 
 def _ensure_local_package_path() -> None:
     package_dir = Path(__file__).resolve().parent
@@ -47,8 +133,9 @@ def _ensure_local_package_path() -> None:
 
 _ensure_local_package_path()
 
-from command_codes import CONSTANTS
-from encoding import MessageEncoder
+from command_codes import CONSTANTS  # noqa: E402
+from encoding import MessageEncoder  # noqa: E402
+
 
 class Basestation(Node):
     __encoder: MessageEncoder
@@ -81,6 +168,21 @@ class Basestation(Node):
 
         self._create_publishers_from_protocol()
 
+        # Semantic arm commands derived from the arm-state key report.
+        self.__arm_command_publisher = self.create_publisher(
+            msg_type=String,
+            topic="/ARM/COMMAND",
+            qos_profile=10,
+        )
+
+        # One atomic sample of the six SpaceMouse axes.  The per-axis
+        # publishers are suppressed below so this is the only axis topic.
+        self.__spacemouse_axes_publisher = self.create_publisher(
+            msg_type=SpaceMouseAxes,
+            topic="/BASESTATION/spacemouse/axes",
+            qos_profile=TELEOP_QOS,
+        )
+
         self.create_subscription(
             msg_type=UInt8MultiArray,
             topic="/XBEE/MESSAGES/RX",
@@ -102,15 +204,24 @@ class Basestation(Node):
                 continue
             if message["name"] in self.DISABLED_MESSAGES:
                 continue
+            # arm_state is translated into /ARM/COMMAND, not exposed raw.
+            if message["name"] == "arm_state":
+                continue
             self.__publishers[message_id] = {}
             message_name = message["name"]
             qos = TELEOP_QOS if message_name in TELEOP_MESSAGES else 10
             for signal_name, signal in message["values"].items():
+                # The six SpaceMouse axes are published together on
+                # /BASESTATION/spacemouse/axes; only buttons stay per-signal.
+                if (message_name == "spacemouse"
+                        and signal_name in CONSTANTS.SPACEMOUSE.ALL_AXES):
+                    continue
                 signal_type = signal.type
                 ros_type = self.__value_types.get(signal_type)
                 if ros_type is None:
                     self.get_logger().warning(
-                        f"Skipping publisher for unsupported signal type: {signal_name}"
+                        "Skipping publisher for unsupported signal type: "
+                        f"{signal_name}"
                     )
                     continue
 
@@ -120,10 +231,12 @@ class Basestation(Node):
                     else message_name
                 )
                 topic = f"/BASESTATION/{topic_namespace}/{signal_name}"
-                self.__publishers[message_id][signal_name] = self.create_publisher(
-                    msg_type=ros_type,
-                    topic=topic,
-                    qos_profile=qos,
+                self.__publishers[message_id][signal_name] = (
+                    self.create_publisher(
+                        msg_type=ros_type,
+                        topic=topic,
+                        qos_profile=qos,
+                    )
                 )
 
     def __on_message_received(self, message: UInt8MultiArray):
@@ -136,11 +249,27 @@ class Basestation(Node):
             self.get_logger().error(f"Failed to decode message: {exc}")
             return
 
+        message_name = self.__encoder.get_message_name(message_id)
+        if message_name == "spacemouse":
+            # Publish every report, even when the payload repeats: the arm
+            # teleop node uses the refresh itself as a liveness signal.
+            self.__spacemouse_axes_publisher.publish(SpaceMouseAxes(
+                x=int(decoded_data.get("x", 0)),
+                y=int(decoded_data.get("y", 0)),
+                z=int(decoded_data.get("z", 0)),
+                rx=int(decoded_data.get("rx", 0)),
+                ry=int(decoded_data.get("ry", 0)),
+                rz=int(decoded_data.get("rz", 0)),
+            ))
         if self._protocol_trace:
             self.get_logger().info(
                 "[protocol rx] id=0x%02X name=%s payload=%s bytes=%s"
                 % (message_id, message_name, decoded_data, raw_bytes.hex(" "))
             )
+
+        if message_id == CONSTANTS.COMPACT_MESSAGES.ARM_STATE_ID:
+            self.__publish_arm_commands(decoded_data)
+            return
 
         publishers = self.__publishers.get(message_id, {})
         signal_defs = self.__encoder.get_messages().get(message_id, {}).get(
@@ -177,11 +306,23 @@ class Basestation(Node):
 
             publisher.publish(value_type(data=value))
 
+    def __publish_arm_commands(self, decoded_data):
+        """Translate one arm-state report into semantic arm commands.
+
+        Press edges start actions, held states repeat the hold-to-run
+        actions, and release edges end or pause hold-to-run actions.  Signals
+        with no current rover command (the old drive/lock modes) are ignored.
+        """
+        for signal, press_state in decoded_data.items():
+            command = arm_command_for(signal, press_state)
+            if command is not None:
+                self.__arm_command_publisher.publish(String(data=command))
+
     def run(self):
         self.get_logger().info("starting basestation ...")
-        self.get_logger().info(
-            f"protocol trace {'enabled' if self._protocol_trace else 'disabled'}"
-        )
+        self.get_logger().info(_format_arm_command_keys())
+        trace = "enabled" if self._protocol_trace else "disabled"
+        self.get_logger().info(f"protocol trace {trace}")
         rclpy.spin(self)
 
 
