@@ -1,0 +1,213 @@
+"""Tests for the arm teleop input shaping and SI command conversion.
+
+The shaping helpers have no ROS dependency and are tested directly.  The
+output conversion is exercised on a bare node so the m/s and rad/s boundary
+is covered without starting an executor.
+"""
+
+import math
+
+import pytest
+from custom_interfaces.msg import Velocity
+
+from arm_teleop.arm_teleop_node import (
+    ArmTeleopNode,
+    AxisHold,
+    AxisShaper,
+    clamp_vector_norm,
+    is_stale,
+    normalize,
+)
+from helpers.arm_constants import (
+    DT,
+    METERS_PER_INCH,
+    RAW_MAX,
+    ROTATION_SENS,
+    SPACEMOUSE_AXIS_NAMES,
+    TRANSLATION_SENS,
+)
+
+
+class _Publisher:
+    """Minimal publisher stand-in that records published messages."""
+
+    def __init__(self):
+        self.messages = []
+
+    def publish(self, msg):
+        self.messages.append(msg)
+
+
+def _make_node(raw_axes):
+    """Build a bare teleop node with shaping disabled for the output test."""
+    node = object.__new__(ArmTeleopNode)
+    node._ArmTeleopNode__axes = {
+        axis: int(raw_axes.get(axis, 0)) for axis in SPACEMOUSE_AXIS_NAMES
+    }
+    node._ArmTeleopNode__axes_received_at = dict.fromkeys(
+        SPACEMOUSE_AXIS_NAMES, None)
+    node._ArmTeleopNode__stale_axes = set()
+    node._ArmTeleopNode__axis_holds = {
+        axis: AxisHold(0.0) for axis in SPACEMOUSE_AXIS_NAMES
+    }
+    node._ArmTeleopNode__shapers = {
+        axis: AxisShaper(deadzone=0.0, exponent=1.0, hysteresis=0.0)
+        for axis in SPACEMOUSE_AXIS_NAMES
+    }
+    node._ArmTeleopNode__translation_sens = TRANSLATION_SENS
+    node._ArmTeleopNode__rotation_sens = ROTATION_SENS
+    node._ArmTeleopNode__input_timeout = 0.0
+    node._ArmTeleopNode__velocity_publisher = _Publisher()
+    return node
+
+
+def _publish(node):
+    node._ArmTeleopNode__publish_commands()
+    message = node._ArmTeleopNode__velocity_publisher.messages[-1]
+    assert isinstance(message, Velocity)
+    return message
+
+
+# ---------------------------------------------------------------------------
+# Output conversion
+# ---------------------------------------------------------------------------
+
+
+def test_zero_axes_publish_a_zero_velocity():
+    message = _publish(_make_node({}))
+    assert message.linear_x == 0.0
+    assert message.linear_y == 0.0
+    assert message.linear_z == 0.0
+    assert message.angular_x == 0.0
+    assert message.angular_y == 0.0
+    assert message.angular_z == 0.0
+
+
+def test_axis_signs_and_sensitivity_convert_to_si_units():
+    message = _publish(_make_node({
+        "x": RAW_MAX,
+        "rz": RAW_MAX,
+    }))
+    translation = TRANSLATION_SENS / DT * METERS_PER_INCH
+    assert message.linear_x == pytest.approx(translation)
+    assert message.angular_z == pytest.approx(-ROTATION_SENS / DT)
+
+    # A positive raw y value contrasts with the +x axis because y uses a -1
+    # sign.
+    message = _publish(_make_node({"y": RAW_MAX}))
+    assert message.linear_y == pytest.approx(-translation)
+
+
+def test_diagonal_push_is_scaled_to_unit_magnitude():
+    message = _publish(_make_node({
+        "x": RAW_MAX,
+        "y": RAW_MAX,
+        "z": RAW_MAX,
+    }))
+    translation = TRANSLATION_SENS / DT * METERS_PER_INCH
+    expected = translation / math.sqrt(3.0)
+    assert message.linear_x == pytest.approx(expected)
+    # y and z both use a -1 sign.
+    assert message.linear_y == pytest.approx(-expected)
+    assert message.linear_z == pytest.approx(-expected)
+
+
+# ---------------------------------------------------------------------------
+# Input shaping
+# ---------------------------------------------------------------------------
+
+
+def close(a, b, tol=1e-9):
+    """Compare two floats with an absolute tolerance."""
+    return math.isclose(a, b, rel_tol=0.0, abs_tol=tol)
+
+
+def test_normalize():
+    assert close(normalize(32767, 127), 1.0)
+    assert close(normalize(-32767, 127), -1.0)
+    assert close(normalize(127, 127), 1.0)
+    assert close(normalize(5, 0), 0.0)
+
+
+def test_deadzone_and_hysteresis():
+    shaper = AxisShaper(deadzone=0.05, exponent=1.0, hysteresis=0.02)
+    assert close(shaper.process(0.0), 0.0)
+    assert close(shaper.process(0.04), 0.0)
+    assert close(shaper.process(0.06), 0.0)
+    assert not shaper.active
+
+    enter = shaper.process(0.08)
+    assert enter > 0.0
+    assert shaper.active
+
+    hold = shaper.process(0.06)
+    assert hold > 0.0
+    assert shaper.active
+
+    drop = shaper.process(0.04)
+    assert close(drop, 0.0)
+    assert not shaper.active
+
+    shaper.process(0.08)
+    shaper.reset()
+    assert not shaper.active
+
+
+def test_curve():
+    shaper = AxisShaper(deadzone=0.05, exponent=2.0, hysteresis=0.0)
+    assert close(shaper.process(1.0), 1.0)
+
+    shaper.reset()
+    half = shaper.process(0.5)
+    expected = ((0.5 - 0.05) / 0.95) ** 2
+    assert close(half, expected)
+    assert close(shaper.process(-0.5), -half)
+
+
+def test_vector_norm():
+    assert close(clamp_vector_norm([1.0, 0.0, 0.0])[0], 1.0)
+    assert clamp_vector_norm([0.0, 0.0, 0.0]) == (0.0, 0.0, 0.0)
+
+    diagonal = clamp_vector_norm([1.0, 1.0, 0.0])
+    assert close(math.hypot(diagonal[0], diagonal[1]), 1.0)
+    assert close(diagonal[0], diagonal[1])
+
+    small = clamp_vector_norm([0.3, 0.4, 0.0])
+    assert close(math.hypot(small[0], small[1]), 0.5)
+
+
+def test_staleness():
+    assert is_stale(None, 10.0, 0.5)
+    assert not is_stale(9.8, 10.0, 0.5)
+    assert is_stale(9.4, 10.0, 0.5)
+    assert not is_stale(None, 10.0, 0.0)
+
+
+def test_axis_hold_bridges_a_dropout():
+    """A brief zero sample is a sensor dropout, not a release."""
+    hold = AxisHold(0.1)
+    assert hold.process(60, 0.0) == 60
+    assert hold.process(0, 0.02) == 60
+    assert hold.process(0, 0.11) == 60
+    assert hold.process(0, 0.13) == 0
+
+
+def test_axis_hold_resets_on_a_new_value():
+    hold = AxisHold(0.1)
+    assert hold.process(60, 0.0) == 60
+    assert hold.process(0, 0.02) == 60
+    assert hold.process(-60, 0.03) == -60
+    assert hold.process(0, 0.04) == -60
+
+
+def test_axis_hold_leaves_rest_at_zero():
+    hold = AxisHold(0.1)
+    assert hold.process(0, 0.0) == 0
+    assert hold.process(0, 1.0) == 0
+
+
+def test_raw_range_uses_the_full_stick_throw():
+    assert normalize(RAW_MAX, RAW_MAX) == 1.0
+    assert normalize(RAW_MAX / 2.0, RAW_MAX) == 0.5
+    assert normalize(RAW_MAX * 2.0, RAW_MAX) == 1.0
+    assert normalize(-RAW_MAX, RAW_MAX) == -1.0
