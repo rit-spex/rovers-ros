@@ -1,0 +1,506 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro"  >
+
+    <xacro:include filename="inertia_macros.xacro" />
+
+    <material name="white">
+        <color rgba="1 1 1 1"/>
+    </material>
+
+    <material name="orange">
+        <color rgba="${255/255} ${120/255} 0 1"/>
+    </material>
+
+    <material name="black">
+        <color rgba="0 0 0 1"/>
+    </material>
+
+    <material name="chassis_gray">
+        <color rgba="0.78 0.78 0.78 1"/>
+    </material>
+
+    <!-- Chassis and wheel geometry. Every dimension comes from the shared
+         constants/geometry.py; the launch file passes them as xacro args
+         (the defaults in robot.urdf.xacro mirror them). The chassis bottom
+         sits ``axle_to_chassis_bottom`` BELOW the wheel-axle plane - that
+         constant is the measured vertical drop from the axle centreline
+         down to the chassis bottom. -->
+    <xacro:property name="wheel_radius"
+        value="${float($(arg wheel_radius))}"/>
+    <xacro:property name="wheel_separation"
+        value="${float($(arg wheel_separation))}"/>
+    <xacro:property name="wheelbase" value="${float($(arg wheelbase))}"/>
+    <xacro:property name="axle_to_chassis_bottom"
+        value="${float($(arg axle_to_chassis_bottom))}"/>
+    <xacro:property name="wheel_width"
+        value="${float($(arg wheel_width))}"/>
+
+    <xacro:property name="chassis_size_x"
+        value="${float($(arg chassis_length))}"/>
+    <xacro:property name="chassis_size_y"
+        value="${float($(arg chassis_width))}"/>
+    <xacro:property name="chassis_size_z"
+        value="${float($(arg chassis_height))}"/>
+    <xacro:property name="chassis_half_width"
+        value="${chassis_size_y / 2.0}"/>
+    <xacro:property name="chassis_center_z"
+        value="${chassis_size_z / 2.0 - axle_to_chassis_bottom}"/>
+    <xacro:property name="max_wheel_effort"
+        value="${float($(arg max_wheel_effort))}"/>
+    <xacro:property name="max_wheel_velocity"
+        value="${float($(arg max_wheel_velocity))}"/>
+    <xacro:property name="wheel_track_y" value="${wheel_separation / 2.0}"/>
+    <xacro:property name="front_wheel_x" value="${wheelbase / 2.0}"/>
+    <xacro:property name="rear_wheel_x" value="${-wheelbase / 2.0}"/>
+
+    <!-- Differential suspension, from the CAD - one rocker arm per side.
+         The arm is an inverted V - a front leg running forward/down and a
+         rear leg running backward/down, joined at a central pivot bracket
+         mounted to the side of base_link.  The pivot is the transverse
+         pitch (Y) axis; a bump under one wheel pitches the arm, so the
+         chassis rises by the average of the two wheels on that side -
+         the classic rocker behaviour.
+
+         Two CAD details are simplified for the URDF tree:
+
+         - the lower tie-rod is a four-bar, not a decorative bar.  A drop
+           link hangs from the pivot housing and a horizontal pushrod runs
+           back to a tab just below the rear hub, holding the rear steering
+           axis upright as the rocker pitches.  URDF cannot close the loop,
+           so the drop link, pushrod, and rear tab are merged into the
+           rocker link as rigid visuals (Option A).  Because the steer
+           joints are fixed, both ends of that visual ride the same rocker
+           link and stay aligned at every rocker angle; and
+         - the left/right averaging gear is a closed chain too, so the two
+           arms move independently and the chassis stays level with
+           base_link. -->
+    <!-- The pivot sits high on the chassis side so the legs visibly angle
+         down to the wheel axles, as in the CAD.  With a 0.30 m half
+         wheelbase this is a ~22 degree drop, giving the chassis its
+         clearance instead of hugging the bottom of the frame. -->
+    <xacro:property name="rocker_pivot_z" value="0.122"/>
+    <xacro:property name="rocker_boss_radius" value="0.030"/>
+    <xacro:property name="rocker_boss_length" value="0.045"/>
+    <xacro:property name="rocker_leg_size" value="0.03"/>
+    <xacro:property name="tie_rod_section" value="0.018"/>
+    <!-- The rear knuckle tab sits just below the hub centreline. -->
+    <xacro:property name="tie_rod_below_axle" value="0.025"/>
+    <xacro:property name="tie_rod_tab_drop"
+        value="${rocker_pivot_z + tie_rod_below_axle}"/>
+    <xacro:property name="rocker_swing" value="0.25"/>
+
+    <!-- The real left/right averaging differential is a closed chain, which
+         a URDF tree cannot express.  With two independent rockers the four
+         ground contacts leave one zero-stiffness chassis pitch mode (the
+         axles force chassis pitch to equal minus the rocker angle), so
+         gravity tips the body onto the +swing limit (~14 degrees nose-down)
+         on flat ground.  A
+         stiff centring spring at each pivot stands in for the differential's
+         common-mode stiffness.  The arms stay revolute, but the body spawns
+         and drives level instead of resting on the stops. -->
+    <xacro:property name="rocker_center_stiffness" value="5000.0"/>
+    <xacro:property name="rocker_pivot_damping" value="150.0"/>
+
+    <!-- The suspension arm runs inboard of the wheel, and the wheel sits
+         outboard on a stub axle.  That offset is what keeps the steering
+         knuckle and C-bracket clear of the tyre face instead of clipping
+         through it.  The wheel centreline still lands on wheel_track_y.
+         Derived from the tyre width, leg thickness, and a 20 mm air gap so
+         the wide tyre cannot intersect the steering gearbox or bracket. -->
+    <xacro:property name="wheel_outboard_offset"
+        value="${wheel_width / 2.0 + rocker_leg_size / 2.0 + 0.020}"/>
+    <xacro:property name="suspension_track_y"
+        value="${wheel_track_y - wheel_outboard_offset}"/>
+
+    <xacro:macro name="rocker_leg" params="leg_x">
+        <xacro:property name="leg_length"
+            value="${sqrt(leg_x * leg_x + rocker_pivot_z * rocker_pivot_z)}"
+            scope="local"/>
+        <!-- URDF pitch about +Y maps local +X to (cos, 0, -sin), so a
+             positive pitch tilts the leg forward/down.  For the rear leg
+             atan2 returns ~160 degrees, which points it backward/down. -->
+        <xacro:property name="leg_pitch"
+            value="${atan2(rocker_pivot_z, leg_x)}" scope="local"/>
+        <xacro:property name="leg_mid_x"
+            value="${leg_x / 2.0}" scope="local"/>
+        <xacro:property name="leg_mid_z"
+            value="${-rocker_pivot_z / 2.0}" scope="local"/>
+
+        <visual>
+            <origin xyz="${leg_mid_x} 0 ${leg_mid_z}"
+                    rpy="0 ${leg_pitch} 0"/>
+            <geometry>
+                <box size="${leg_length} ${rocker_leg_size} ${rocker_leg_size}"/>
+            </geometry>
+            <material name="black"/>
+        </visual>
+        <collision>
+            <origin xyz="${leg_mid_x} 0 ${leg_mid_z}"
+                    rpy="0 ${leg_pitch} 0"/>
+            <geometry>
+                <box size="${leg_length} ${rocker_leg_size} ${rocker_leg_size}"/>
+            </geometry>
+        </collision>
+    </xacro:macro>
+
+    <xacro:macro name="rocker" params="name side">
+        <joint name="${name}_rocker_joint" type="revolute">
+            <parent link="base_link"/>
+            <child link="${name}_rocker"/>
+            <origin xyz="0 ${side * suspension_track_y} ${rocker_pivot_z}"
+                    rpy="0 0 0"/>
+            <!-- Transverse (pitch) axis.  The arm carries one front and one
+                 rear wheel, so it must seesaw fore-aft when a wheel hits a
+                 bump.  An X (roll) axis would swing the whole side arm
+                 laterally instead. -->
+            <axis xyz="0 1 0"/>
+            <!-- A passive rocker still needs a real swing limit, damping,
+                 and a nonzero effort/velocity so the physics engine cannot
+                 treat the pivot as unconstrained or as a locked joint. -->
+            <limit lower="${-rocker_swing}" upper="${rocker_swing}"
+                   effort="500" velocity="5.0"/>
+            <!-- Damp the seesaw so a bump or spawn impulse settles instead
+                 of rocking forever, and add friction at the pivot. -->
+            <dynamics damping="${rocker_pivot_damping}" friction="1.0"/>
+        </joint>
+
+        <!-- Common-mode centring spring (see rocker_center_stiffness). -->
+        <gazebo reference="${name}_rocker_joint">
+            <implicitSpringDamper>true</implicitSpringDamper>
+            <springStiffness>${rocker_center_stiffness}</springStiffness>
+            <springReference>0</springReference>
+        </gazebo>
+
+        <link name="${name}_rocker">
+            <!-- Pivot boss, aligned with the transverse pitch axis. -->
+            <visual>
+                <origin xyz="0 0 0" rpy="${pi / 2} 0 0"/>
+                <geometry>
+                    <cylinder radius="${rocker_boss_radius}"
+                              length="${rocker_boss_length}"/>
+                </geometry>
+                <material name="black"/>
+            </visual>
+            <collision>
+                <origin xyz="0 0 0" rpy="${pi / 2} 0 0"/>
+                <geometry>
+                    <cylinder radius="${rocker_boss_radius}"
+                              length="${rocker_boss_length}"/>
+                </geometry>
+            </collision>
+            <xacro:rocker_leg leg_x="${front_wheel_x}"/>
+            <xacro:rocker_leg leg_x="${rear_wheel_x}"/>
+            <!-- Lower tie-rod four-bar (Option A).  The vertical drop link
+                 leaves the pivot housing, then the horizontal pushrod runs
+                 rearward to the rear knuckle tab just below the hub.  The
+                 real linkage keeps the rear steering axis vertical as the
+                 rocker pitches.  This rover is skid-steer with fixed steer
+                 joints, so the pod tilts with the rocker; that is
+                 acceptable on mostly flat test terrain.  The visual stays
+                 aligned because both ends ride the same rocker link. -->
+            <visual name="tie_rod_drop_link">
+                <origin xyz="0 0 ${-tie_rod_tab_drop / 2.0}" rpy="0 0 0"/>
+                <geometry>
+                    <box size="0.022 0.022 ${tie_rod_tab_drop}"/>
+                </geometry>
+                <material name="white"/>
+            </visual>
+            <visual name="tie_rod">
+                <origin xyz="${rear_wheel_x / 2.0} 0 ${-tie_rod_tab_drop}"
+                        rpy="0 0 0"/>
+                <geometry>
+                    <box size="${front_wheel_x} ${tie_rod_section}
+                               ${tie_rod_section}"/>
+                </geometry>
+                <material name="white"/>
+            </visual>
+            <visual name="tie_rod_rear_tab">
+                <origin xyz="${rear_wheel_x} 0 ${-tie_rod_tab_drop}"
+                        rpy="0 0 0"/>
+                <geometry>
+                    <box size="0.030 0.030 0.030"/>
+                </geometry>
+                <material name="white"/>
+            </visual>
+            <xacro:inertial_box mass="0.5"
+                x="${wheelbase}" y="${rocker_leg_size}" z="${rocker_leg_size}">
+                <origin xyz="0 0 ${-rocker_pivot_z / 2.0}" rpy="0 0 0"/>
+            </xacro:inertial_box>
+        </link>
+
+        <gazebo reference="${name}_rocker">
+            <material>Gazebo/Black</material>
+        </gazebo>
+    </xacro:macro>
+
+    <!-- Pivot bracket - fixed connector from the side of the chassis out to
+         the rocker pivot. -->
+    <xacro:macro name="rocker_bracket" params="name side">
+        <xacro:property name="bracket_center_y"
+            value="${side * (suspension_track_y + chassis_half_width) / 2.0}"
+            scope="local"/>
+        <xacro:property name="bracket_length"
+            value="${suspension_track_y - chassis_half_width}" scope="local"/>
+
+        <joint name="${name}_bracket_joint" type="fixed">
+            <parent link="base_link"/>
+            <child link="${name}_bracket"/>
+            <origin xyz="0 ${bracket_center_y} ${rocker_pivot_z}"
+                    rpy="0 0 0"/>
+        </joint>
+
+        <link name="${name}_bracket">
+            <visual>
+                <geometry>
+                    <box size="0.05 ${bracket_length} 0.04"/>
+                </geometry>
+                <material name="black"/>
+            </visual>
+            <collision>
+                <geometry>
+                    <box size="0.05 ${bracket_length} 0.04"/>
+                </geometry>
+            </collision>
+            <xacro:inertial_box mass="0.2"
+                x="0.05" y="${bracket_length}" z="0.04">
+                <origin xyz="0 0 0" rpy="0 0 0"/>
+            </xacro:inertial_box>
+        </link>
+
+        <gazebo reference="${name}_bracket">
+            <material>Gazebo/Black</material>
+        </gazebo>
+    </xacro:macro>
+
+    <!-- One corner steering pod - the CAD's vertical servo atop a C-bracket
+         with coil-over springs, treated as a single rigid link per corner.
+         The steering axis passes through the wheel-hub centre (zero scrub
+         radius), so the wheel pivots in place.  The servo and vertical
+         knuckle plate sit inboard of the tyre sidewall; a top bridge and
+         the lower stub axle wrap around the inner hub to form the C.
+
+         The steer joint stays fixed on purpose.  This rover is skid-steer,
+         with no steering actuator or controller, so free revolute pods
+         would caster randomly and break diff-drive tracking.  Turning them
+         into real steering joints is a separate change that also needs
+         ros2_control command interfaces and a steering controller. -->
+    <xacro:property name="steer_pod_radius" value="0.032"/>
+    <xacro:property name="steer_pod_length" value="0.090"/>
+    <xacro:property name="steer_pod_gap" value="0.020"/>
+    <xacro:property name="steer_plate_thickness" value="0.012"/>
+    <xacro:property name="steer_plate_width" value="0.050"/>
+    <xacro:property name="steer_stub_radius" value="0.022"/>
+
+    <xacro:macro name="steer" params="name rocker x side">
+        <xacro:property name="pod_bottom_z"
+            value="${wheel_radius + steer_pod_gap}" scope="local"/>
+        <xacro:property name="pod_top_z"
+            value="${pod_bottom_z + steer_pod_length}" scope="local"/>
+        <xacro:property name="pod_center_z"
+            value="${pod_bottom_z + steer_pod_length / 2.0}" scope="local"/>
+        <!-- The servo and bracket live inboard of the tyre, so their local
+             Y offset is -side * wheel_outboard_offset.  The joint origin
+             below is the wheel centreline. -->
+        <xacro:property name="pod_y"
+            value="${-side * wheel_outboard_offset}" scope="local"/>
+        <xacro:property name="stub_y"
+            value="${-side * wheel_outboard_offset / 2.0}" scope="local"/>
+
+        <joint name="${name}_joint" type="fixed">
+            <parent link="${rocker}"/>
+            <child link="${name}"/>
+            <origin xyz="${x} ${side * wheel_outboard_offset}
+                         ${-rocker_pivot_z}" rpy="0 0 0"/>
+        </joint>
+
+        <link name="${name}">
+            <!-- Vertical steering servo, above the wheel and inboard of
+                 the tyre sidewall. -->
+            <visual>
+                <origin xyz="0 ${pod_y} ${pod_center_z}" rpy="0 0 0"/>
+                <geometry>
+                    <cylinder radius="${steer_pod_radius}"
+                              length="${steer_pod_length}"/>
+                </geometry>
+                <material name="chassis_gray"/>
+            </visual>
+            <!-- Vertical knuckle plate under the servo, inboard of the
+                 tyre. -->
+            <visual>
+                <origin xyz="0 ${pod_y} ${pod_bottom_z / 2.0}" rpy="0 0 0"/>
+                <geometry>
+                    <box size="${steer_plate_width} ${steer_plate_thickness}
+                               ${pod_bottom_z}"/>
+                </geometry>
+                <material name="black"/>
+            </visual>
+            <!-- Top bridge of the C-bracket from the inboard servo/knuckle
+                 outward over the tyre to the steering-axis centreline. -->
+            <visual>
+                <origin xyz="0 ${pod_y / 2.0} ${pod_bottom_z}" rpy="0 0 0"/>
+                <geometry>
+                    <box size="${steer_plate_width} ${wheel_outboard_offset}
+                               0.012"/>
+                </geometry>
+                <material name="black"/>
+            </visual>
+            <!-- Lower stub axle closes the C from the knuckle to the wheel
+                 centre at hub height. -->
+            <visual>
+                <origin xyz="0 ${stub_y} 0" rpy="${pi / 2} 0 0"/>
+                <geometry>
+                    <cylinder radius="${steer_stub_radius}"
+                              length="${wheel_outboard_offset}"/>
+                </geometry>
+                <material name="black"/>
+            </visual>
+            <!-- Only the servo collides.  The bracket and stub are
+                 visual-only because the stub reaches into the wheel body
+                 and would otherwise cause contact jitter. -->
+            <collision>
+                <origin xyz="0 ${pod_y} ${pod_center_z}" rpy="0 0 0"/>
+                <geometry>
+                    <cylinder radius="${steer_pod_radius}"
+                              length="${steer_pod_length}"/>
+                </geometry>
+            </collision>
+            <xacro:inertial_box mass="0.35"
+                x="${steer_plate_width}"
+                y="${wheel_outboard_offset + wheel_width}" z="${pod_top_z}">
+                <origin xyz="0 ${pod_y / 2.0} ${pod_top_z / 2.0}"
+                        rpy="0 0 0"/>
+            </xacro:inertial_box>
+        </link>
+
+        <gazebo reference="${name}">
+            <material>Gazebo/DarkGrey</material>
+        </gazebo>
+    </xacro:macro>
+
+
+    <!-- BASE LINK -->
+
+    <link name="base_link">
+
+    </link>
+
+    <!-- BASE FOOTPRINT LINK-->
+
+    <!-- REP-120 ground frame.  base_link sits at the wheel-axle plane, so
+         the floor is one wheel radius below it when the rover is level. -->
+    <joint name="base_footprint_joint" type="fixed">
+        <parent link="base_link"/>
+        <child link="base_footprint"/>
+        <origin xyz="0 0 ${-wheel_radius}" rpy = "0 0 0"/>
+    </joint>
+
+    <link name="base_footprint">
+    </link>
+
+    <!-- CHASSIS LINK -->
+
+    <joint name="chassis_joint" type="fixed">
+        <parent link="base_link"/>
+        <child link="chassis"/>
+        <origin xyz="0 0 ${chassis_center_z}"/>
+    </joint>
+
+    <link name="chassis">
+        <visual>
+            <origin xyz="0 0 0"/>
+            <geometry>
+                <box size="${chassis_size_x} ${chassis_size_y} ${chassis_size_z}"/>
+            </geometry>
+            <material name="chassis_gray"/>
+        </visual>
+        <collision>
+            <origin xyz="0 0 0"/>
+            <geometry>
+                <box size="${chassis_size_x} ${chassis_size_y} ${chassis_size_z}"/>
+            </geometry>
+        </collision>
+        <!-- Rover body mass from the hardware mass budget.  The arm adds
+             another 17 kg of moving links on top of this (see arm.xacro),
+             so keep the battery and electronics low in this box: a fully
+             extended arm shifts the combined centre of mass forward.
+             Gazebo lumps the chassis into base_link through its fixed
+             joint at spawn, so the effective base mass also includes the
+             fixed suspension hardware below. -->
+        <xacro:inertial_box mass="30.0"
+            x="${chassis_size_x}" y="${chassis_size_y}" z="${chassis_size_z}">
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </xacro:inertial_box>
+    </link>
+
+    <gazebo reference="chassis">
+        <material>Gazebo/Grey</material>
+    </gazebo>
+
+    <!-- One wheel with a cylinder collision matching the tyre.  A cylinder
+         keeps a line contact along the tread, so the wheel resists sideways
+         slip like a real tyre instead of pivoting on a single sphere point.
+         Bearing drag and explicit contact friction stop the rover creeping
+         after a spawn impulse.  The joint limits carry the drive motor
+         nameplate - a REV NEO through a 48:1 gearbox (constants/motors.py). -->
+    <xacro:macro name="wheel" params="name parent x y">
+        <joint name="${name}_joint" type="continuous">
+            <parent link="${parent}"/>
+            <child link="${name}"/>
+            <origin xyz="${x} ${y} 0" rpy="-${pi/2} 0 0"/>
+            <axis xyz="0 0 1"/>
+            <limit effort="${max_wheel_effort}"
+                   velocity="${max_wheel_velocity}"/>
+            <dynamics damping="0.3" friction="0.05"/>
+        </joint>
+
+        <link name="${name}">
+            <visual>
+                <geometry>
+                    <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+                </geometry>
+                <material name="orange"/>
+            </visual>
+            <collision>
+                <geometry>
+                    <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+                </geometry>
+            </collision>
+            <xacro:inertial_cylinder mass="0.4"
+                length="${wheel_width}" radius="${wheel_radius}">
+                <origin xyz="0 0 0" rpy="0 0 0"/>
+            </xacro:inertial_cylinder>
+        </link>
+
+        <gazebo reference="${name}">
+            <material>Gazebo/Orange</material>
+            <mu1>1.2</mu1>
+            <mu2>1.2</mu2>
+            <kp>1000000.0</kp>
+            <kd>100.0</kd>
+        </gazebo>
+    </xacro:macro>
+
+    <xacro:rocker name="left" side="1"/>
+    <xacro:rocker name="right" side="-1"/>
+    <xacro:rocker_bracket name="left" side="1"/>
+    <xacro:rocker_bracket name="right" side="-1"/>
+
+    <xacro:steer name="left_front_steer" rocker="left_rocker" side="1"
+        x="${front_wheel_x}"/>
+    <xacro:steer name="left_rear_steer" rocker="left_rocker" side="1"
+        x="${rear_wheel_x}"/>
+    <xacro:steer name="right_front_steer" rocker="right_rocker" side="-1"
+        x="${front_wheel_x}"/>
+    <xacro:steer name="right_rear_steer" rocker="right_rocker" side="-1"
+        x="${rear_wheel_x}"/>
+
+    <xacro:wheel name="left_front_wheel" parent="left_front_steer" x="0"
+        y="0"/>
+    <xacro:wheel name="left_rear_wheel" parent="left_rear_steer" x="0"
+        y="0"/>
+    <xacro:wheel name="right_front_wheel" parent="right_front_steer" x="0"
+        y="0"/>
+    <xacro:wheel name="right_rear_wheel" parent="right_rear_steer" x="0"
+        y="0"/>
+
+</robot>

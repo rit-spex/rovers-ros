@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro"  name="robot">
+
+    <xacro:arg name="robot_config" default="arm_drivebase"/>
+    <xacro:property name="robot_build" value="$(arg robot_config)"/>
+
+    <!-- Geometry defaults mirror constants/geometry.py. The launch file
+         passes the live constants into xacro; these defaults keep direct
+         xacro processing (tests, manual inspection) correct too. -->
+    <xacro:arg name="wheel_radius" default="0.156210000"/>
+    <xacro:arg name="wheel_separation" default="0.780897600"/>
+    <xacro:arg name="wheelbase" default="0.599922600"/>
+    <xacro:arg name="axle_to_chassis_bottom" default="0.006350000"/>
+    <xacro:arg name="wheel_width" default="0.100000000"/>
+    <xacro:arg name="chassis_length" default="0.499999000"/>
+    <xacro:arg name="chassis_width" default="0.299999400"/>
+    <xacro:arg name="chassis_height" default="0.170000000"/>
+    <!-- Drive motor limits mirror constants/motors.py - a REV NEO through a
+         48:1 gearbox stalls at 99.84 N m and spins free at 12.383 rad/s at
+         the wheel. -->
+    <xacro:arg name="max_wheel_effort" default="99.840000000"/>
+    <xacro:arg name="max_wheel_velocity" default="12.383111043"/>
+    <xacro:arg name="arm_a0" default="0.160528000"/>
+    <xacro:arg name="arm_a1" default="0.463550000"/>
+    <xacro:arg name="arm_a2" default="0.495300000"/>
+    <xacro:arg name="arm_a3" default="0.304800000"/>
+
+    <xacro:include filename="robot_core.xacro" />
+
+    <xacro:if value="${robot_build == 'arm_drivebase'}">
+        <xacro:include filename="arm.xacro" />
+    </xacro:if>
+
+    <xacro:include filename="ros2_control.xacro" />
+
+    <xacro:include filename="lidar.xacro" />
+
+    <xacro:include filename="camera.xacro" />
+
+
+
+</robot>

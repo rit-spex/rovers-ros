@@ -12,6 +12,7 @@ src/
   constants/           shared CAN/protocol constants (cross-cutting leaf)
   custom_interfaces/   shared ROS message definitions (cross-cutting leaf)
   main/                real-rover composition root
+  simulation/          Gazebo assets, bridges, GUI plugin, and RViz view
   subsystems/          hardware and capability subsystems:
     arm/               arm control and drivers
     autonomous/        navigation, SLAM, pathfinding
@@ -30,13 +31,22 @@ every package:
   `communications/`.
 - **By hardware subsystem** — `subsystems/arm/`, `subsystems/chassis/`,
   `subsystems/status_led/`.
-- **By deployment target** — `main/` (real rover) versus the simulation
-  packages, which are added in a later commit.
+- **By deployment target** — `main/` (real rover) versus `simulation/`
+  (Gazebo).
 - **By provenance** — vendored packages (`joy_tester`,
   `pointcloud_to_laserscan`) and the `lib/rovers-protocol` submodule.
 
-For a primer on the ROS 2 runtime graph, node lifecycle, QoS, and adding a
-new node, see [`ROS2_EXPLAINED.md`](ROS2_EXPLAINED.md).
+`simulation/` means *Gazebo-specific*. `can_udp` and `xbee_udp` are
+simulation-only transports and currently stay under `communications/` until
+the transport move lands. `main/launch/main_launch.xml` and
+`simulation/rover_simulation/launch/simulation_launch.xml` are parallel
+composition roots: they select real versus simulated transports while
+sharing the same subsystem nodes.
+
+See `src/simulation/README.md` for the Gazebo stack, its topic namespaces,
+and its launch entry points. For a primer on the ROS 2 runtime graph, node
+lifecycle, QoS, and adding a new node, see
+[`ROS2_EXPLAINED.md`](ROS2_EXPLAINED.md).
 
 ## Shared Protocol Submodule
 
@@ -142,6 +152,14 @@ This starts the real transports (`can_comms`, `xbee`), `basestation_node`,
 `master_node`, and `status_led`. It expects the CAN interface and the XBee
 radio to be attached; `xbee_node` logs a warning and keeps running if the
 radio is missing, but `can_comms` cannot open `can0` without it.
+
+### Simulation
+
+```bash
+ros2 launch rover_simulation launch_sim.launch.py [robot_config:=drivebase|arm_drivebase|life_drivebase]
+```
+
+See `src/simulation/README.md` for the simulated drive and arm bridges.
 
 To launch the **real** rover stack automatically at boot, install the systemd
 unit (it runs `main_launch.xml`):
