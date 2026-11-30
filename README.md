@@ -156,10 +156,30 @@ radio is missing, but `can_comms` cannot open `can0` without it.
 ### Simulation
 
 ```bash
-ros2 launch rover_simulation launch_sim.launch.py [robot_config:=drivebase|arm_drivebase|life_drivebase]
+# Full simulation: Gazebo + simulated rover stack + basestation
+./scripts/sim.sh start [drivebase|arm_drivebase|life_drivebase]
+
+# Simulated rover stack only, no Gazebo or GUI (headless machines)
+./scripts/sim.sh stack [config]
+
+# RViz view of the simulated rover
+./scripts/sim.sh view
+
+# Restart / stop / inspect
+./scripts/sim.sh restart [config]
+./scripts/sim.sh stop
+./scripts/sim.sh status
 ```
 
-See `src/simulation/README.md` for the simulated drive and arm bridges.
+`sim.sh start` needs `gnome-terminal` and a graphical session; it builds the
+workspace, then opens one tab each for Gazebo, the rover stack, and the
+basestation (the last one only when `BASE_WS` exists). `reset` is accepted as
+an alias for `restart`. The Gazebo window contains the robot-configuration
+selector and the simulation restart button.
+
+The configuration argument selects the simulated build and is remembered in
+`~/.config/rovers-ros/sim_config`; the default is `arm_drivebase`. See
+`src/simulation/README.md` for the simulated drive and arm bridges.
 
 To launch the **real** rover stack automatically at boot, install the systemd
 unit (it runs `main_launch.xml`):

@@ -64,10 +64,13 @@ URDF, otherwise the controller manager fails to start and no controllers
 
 ## Running
 
-Launch Gazebo and the simulated rover stack directly:
+Use the workspace entry point:
 
 ```bash
-ros2 launch rover_simulation launch_sim.launch.py
+./scripts/sim.sh start
+./scripts/sim.sh reset
+./scripts/sim.sh stop
+./scripts/sim.sh view      # RViz view, once the stack is running
 ```
 
 `launch_sim.launch.py` starts Gazebo, the robot state publisher, the
@@ -118,11 +121,13 @@ without a position controller. The fallback is a no-op on a normal startup.
 
 ### Camera and perception
 
-The mast-mounted camera looks forward over the arm, matching the CAD. When
-the arm is extended forward it passes through the lower part of the camera
-field of view, so perception runs should either stow the arm to the side or
-rear, or filter the arm links out of the depth/point-cloud pipeline. This is
-a mounting-geometry consequence, not a URDF error.
+The tall camera mast is mounted on the chassis rear-left corner
+(negative X, positive Y), with a short GPS/comms mast on the rear-right
+corner. The camera looks forward and level over the arm, matching the CAD. When the arm
+is extended forward it passes through the lower part of the camera field of
+view, so perception runs should either stow the arm to the side or rear, or
+filter the arm links out of the depth/point-cloud pipeline. This is a
+mounting-geometry consequence, not a URDF error.
 
 `drivebase_sim_node` applies a small per-wheel motor deadzone
 (`motor_deadzone`, default `0.1` m/s) so tiny drive commands do not creep the
@@ -136,16 +141,22 @@ height, arm link lengths, and wheelbase; `rsp.launch.py` passes them into the
 xacro as arguments, and `test/test_geometry_sync.py` keeps the xacro defaults
 and controller config from drifting.
 
-The URDF's +X axis is the front, where the LiDAR is mounted; the tall camera
-mast and E-stop end are at -X. Positive wheel velocity produces +X thrust, so
-`+cmd_vel.linear.x` drives toward the LiDAR end.
+The URDF's +X axis is the front, where the LiDAR is mounted; the tall
+camera mast, short GPS/comms mast, and E-stop end are at -X. Positive wheel
+velocity produces +X thrust, so `+cmd_vel.linear.x` drives toward the LiDAR
+end.
 
-Each rocker carries the CAD's lower four-bar as merged visuals: a drop link
-at the pivot housing and a rearward pushrod to a tab just below the rear hub.
-The real linkage holds the rear steering axis upright as the rocker pitches.
+The chassis box is longer than it is wide, and its bottom sits roughly half
+a wheel diameter above the ground. The rocker pivots are high on the chassis
+sides, so the arms visibly angle down to the steering knuckles. Each rocker
+carries the CAD's lower four-bar as merged visuals: a white drop link at the
+pivot housing and a rearward pushrod to a tab just below the rear hub. The
+real linkage holds the rear steering axis upright as the rocker pitches.
 This rover is skid-steer with fixed steer joints, so the simulated pod tilts
 with the rocker; that is acceptable on the mostly flat test terrain, and the
 merged visuals remain aligned because both ends ride the same rocker link.
+The steering axis passes through the wheel hub so the tyre has zero scrub
+radius, and the inboard servo sits on a C-bracket around the inner hub.
 
 ## Drive path parity
 
@@ -194,22 +205,29 @@ life_drivebase   drivebase + life telemetry (no life hardware model)
 `life_drivebase` currently enables the life-detection telemetry flag; it does
 not add life hardware to the Gazebo model.
 
-Set it with the launch argument:
+Set it with the script:
+
+```bash
+./scripts/sim.sh start arm_drivebase
+./scripts/sim.sh stack life_drivebase
+```
+
+or directly:
 
 ```bash
 ros2 launch rover_simulation launch_sim.launch.py robot_config:=arm_drivebase
 ```
 
-The default is saved in `~/.config/rovers-ros/sim_config`. The Gazebo
+The default is saved in `~/.config/rovers-ros/sim_config` and is `arm_drivebase`. The Gazebo
 **Simulation Control** panel can change it and restart the simulation.
 
 `master_node` starts with E-STOP latched. It tolerates up to 1 second
 without a basestation heartbeat before latching again, so a single delayed
 UDP/radio packet does not stop the rover. A recovered heartbeat does **not**
 clear the latch: the operator must press **Enter** on the basestation
-keyboard (`/BASESTATION/operator/enter`) while the link is live. The
-basestation must be running when the operator presses Enter; otherwise the
-rover stays stopped until a heartbeat is published and Enter is pressed.
+keyboard (`/BASESTATION/operator/enter`) while the link is live. `sim.sh
+start` runs the basestation, so press Enter once there; `sim.sh stack` alone
+stays stopped until a heartbeat is published and Enter is pressed.
 
 ## Keyboard
 

@@ -6,7 +6,9 @@ Helper scripts for building, sourcing, and running the rover workspace.
 |---|---|
 | `source.sh` | Source ROS 2, the workspace overlay, and the workspace `.venv` (created/installed by default) |
 | `common.sh` | Shared paths, build helpers, and process cleanup (source only) |
-| `autoboot/install.sh` | Install the systemd unit that launches the rover stack at boot |
+| `sim.sh` | Start/stop the simulation, run the rover stack headless, or open the RViz view |
+| `restart_gazebo.sh` | Rebuild and restart Gazebo + rover stack (used by the GUI panel) |
+| `autoboot/install.sh` | Install the systemd unit that launches the rover stack at boot (`--maker-faire` adds the simulated Teensy) |
 | `autoboot/uninstall.sh` | Stop, disable, and remove the autoboot systemd unit |
 | `can/install.sh` | Install the narrow passwordless sudo rule for `can0` setup |
 
@@ -28,7 +30,34 @@ source scripts/source.sh --run
 
 # Both
 source scripts/source.sh --build --run
+
+# Full simulation: Gazebo + rover stack + basestation
+./scripts/sim.sh start [drivebase|arm_drivebase|life_drivebase]
+
+# Rover stack only, no Gazebo or GUI
+./scripts/sim.sh stack [config]
+
+# RViz view of the simulated rover
+./scripts/sim.sh view
+
+# Restart / stop / inspect
+./scripts/sim.sh restart [config]
+./scripts/sim.sh stop
+./scripts/sim.sh status
 ```
+
+`sim.sh start` requires `gnome-terminal` and a graphical session. Use
+`sim.sh stack` on a headless machine.
+
+The Gazebo and rover-stack tabs start together. The basestation tab waits
+until `/master_node`, `/xbee_udp`, `/telemetry_uplink`, and `/basestation` are
+running; for `arm_drivebase` it also waits for the arm nodes and the
+`/ARM/ACTION/ACTIVE` and `/ARM/JOINT/CURRENT_*` topics to exist. It does not
+wait for arm feedback to become `ready`: the simulated arm withholds feedback
+until the master leaves its boot E-STOP, which needs the basestation heartbeat
+(and an Enter press), so waiting on feedback would deadlock startup. The wait
+is bounded by `ROVER_READY_TIMEOUT_SEC` (default 90 s); on timeout it logs a
+warning and starts the basestation anyway so the failure remains visible.
 
 `source.sh --build` runs `colcon build --symlink-install` after sourcing and
 refreshes the overlay. `source.sh --arm` implies `--build` but skips the
@@ -36,6 +65,10 @@ simulation-heavy packages (`rover_simulation`, `gazebo_sim_control`, and
 `pointcloud_to_laserscan`), so an arm/hardware rebuild does not touch Gazebo or
 pointcloud. `source.sh --run` runs
 `ros2 launch main main_launch.xml`. If the build fails, `--run` is skipped.
+
+`restart_gazebo.sh` is what the in-Gazebo Simulation Control panel calls. It
+rebuilds the sim packages, stops the Gazebo GUI and rover stack, then starts
+them again. The external basestation process is left running.
 
 ## Environment variables
 
@@ -47,6 +80,10 @@ pointcloud. `source.sh --run` runs
 | `ROVER_VENV_INSTALL` | `1` | Install `requirements.txt` when modules are missing; `force` retries |
 | `ROS_WS` | directory containing `scripts/` | Rover workspace root |
 | `BASE_WS` | `$ROS_WS/../rovers-basestation` | Basestation workspace |
+| `WORLD` | `empty.world` | World file in `rover_simulation/worlds/` |
+| `ROBOT_CONFIG` | saved config, else `arm_drivebase` | Build selection |
+| `ROVER_READY_TIMEOUT_SEC` | `90` | Max basestation wait for the rover stack |
+| `SIM_STATE_DIR` | `${XDG_RUNTIME_DIR:-/tmp}/rovers-sim` | Tab state and logs |
 
 `source.sh` also appends the venv's `site-packages` directories to
 `PYTHONPATH`. ROS console scripts are generated with `#!/usr/bin/python3`, so
@@ -89,3 +126,31 @@ Deleting `install/` while a shell still has it sourced leaves dead entries in
 `AMENT_PREFIX_PATH` / `CMAKE_PREFIX_PATH`; colcon then warns that those paths
 do not exist. `source.sh` prunes entries whose directory is gone, or you can
 open a fresh shell and source `/opt/ros/humble/setup.bash` again.
+
+`gazebo_sim_control` is optional at CMake level: if Gazebo Classic or Qt5 is
+not installed, it configures and installs as an empty package instead of
+failing. That lets a hardware-only Jetson build the entire workspace with
+`colcon build`, even though the simulation GUI plugin is not needed there.
+
+## Gazebo ros2_control plugin
+
+`gazebo_ros2_control` supplies `libgazebo_ros2_control.so`, which loads the
+controller manager inside Gazebo. It is a system dependency (declared in
+`rover_simulation/package.xml`), so install it system-wide:
+
+```bash
+sudo apt install ros-humble-gazebo-ros2-control
+```
+
+`setup_gazebo()` in `common.sh` exports the workspace GUI plugin path and
+stops with install instructions if `gazebo_ros2_control` is missing.
+
+## Logs
+
+`restart_gazebo.sh` writes to `$SIM_STATE_DIR/logs/`:
+
+```text
+build.log    colcon output
+gazebo.log   Gazebo launch output
+stack.log    rover stack launch output
+```
