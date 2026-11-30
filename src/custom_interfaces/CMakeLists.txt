@@ -18,6 +18,9 @@ set(msg_files
     "msg/UDPPacket.msg"
     "msg/ArmWrist.msg"
     "msg/Pose.msg"
+    "msg/ArmJointsPose.msg"
+    "msg/ArmJointsRequest.msg"
+    "msg/ArmState.msg"
     "msg/Velocity.msg"
     "msg/SpaceMouseAxes.msg"
 )
