@@ -174,7 +174,9 @@ ROVER_CORE_NODES=(
 )
 ARM_STACK_NODES=(
     /arm_sim
+    /arm_sim_teensy
     /arm_route_planner
+    /arm_safety_limits
     /arm_action_driver
     /arm_master
 )
