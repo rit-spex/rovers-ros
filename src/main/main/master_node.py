@@ -152,6 +152,8 @@ class Master(Node):
             qos_profile=10,
         )
 
+        # The global rover master owns arm enable and E-stop.  arm_master
+        # only consumes these levels; it never publishes them.
         self.__arm_node_enable_publisher = self.create_publisher(
             msg_type=Bool,
             topic="/ARM/STATE/ENABLED",
