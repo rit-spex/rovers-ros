@@ -110,17 +110,17 @@ ROS 2 Humble is required. From the workspace root:
 
 ```bash
 colcon build --symlink-install
-source source.sh
+source scripts/source.sh
 ```
 
 Or do both with:
 
 ```bash
-source source.sh --build
+source scripts/source.sh --build
 ```
 
-`--symlink-install` is what the helper script uses; it keeps Python package
-files live-linked so source edits do not require a rebuild. `source.sh`
+`--symlink-install` is what the helper scripts use; it keeps Python package
+files live-linked so source edits do not require a rebuild. `scripts/source.sh`
 reports the overlay and the last build time.
 
 ## Running
@@ -134,7 +134,7 @@ ros2 launch main main_launch.xml
 Or source and launch in one step:
 
 ```bash
-source source.sh --run
+source scripts/source.sh --run
 ```
 
 This starts the real transports (`can_comms`, `xbee`), `basestation_node`,
@@ -142,6 +142,17 @@ This starts the real transports (`can_comms`, `xbee`), `basestation_node`,
 `master_node`, and `status_led`. It expects the CAN interface and the XBee
 radio to be attached; `xbee_node` logs a warning and keeps running if the
 radio is missing, but `can_comms` cannot open `can0` without it.
+
+To launch the **real** rover stack automatically at boot, install the systemd
+unit (it runs `main_launch.xml`):
+
+```bash
+./scripts/autoboot/install.sh     # enable at boot
+./scripts/autoboot/uninstall.sh   # disable and remove
+```
+
+See `scripts/README.md` for the helper scripts, environment variables, and
+log locations.
 
 ## E-STOP re-arm
 
@@ -155,6 +166,19 @@ While the heartbeat latch is active the arm's OpenCAN joints keep torque and
 hold their measured pose, so the arm does not fall; the CAN transport does not
 send their disable defaults.
 
+## CAN permissions
+
+`can_comms` configures `can0` at startup with `ip link set`, which normally
+requires root. Install the one-time rule:
+
+```bash
+./scripts/can/install.sh
+```
+
+This writes `/etc/sudoers.d/rovers-can` allowing only
+`ip link set can0 ...` for the invoking user. `reset_can.zsh` then uses
+`sudo -n`, so autoboot never blocks on a password prompt.
+
 ## Connecting to the rover
 
 ```bash
@@ -166,6 +190,6 @@ Then:
 
 ```bash
 cd ~/ros/rovers-ros
-source source.sh
+source scripts/source.sh
 ros2 launch main main_launch.xml
 ```
