@@ -13,17 +13,38 @@ runs it with `/bin/bash` and sets `SHELL=/bin/bash`, so a zsh login shell on
 the rover does not affect autoboot; `autoboot.sh` also re-execs itself under
 bash if started from another shell.
 
+## Maker Faire mode
+
+Pass `--maker-faire` to also start `arm_simulated_teensy_node` alongside the
+normal rover stack:
+
+```bash
+./scripts/autoboot/install.sh --maker-faire
+```
+
+This uses the `main` package's `maker_faire_launch.xml`
+(`ros2 launch main maker_faire_launch.xml`), an autoboot-only profile
+that includes `main_launch.xml` and adds the simulated wrist/gripper Teensy.
+`main_launch.xml` itself is not changed, so manual launches are unaffected.
+Re-run `install.sh` without the flag to go back to the normal profile.
+
+`autoboot.sh` accepts the same flag for direct foreground runs:
+
+```bash
+./scripts/autoboot/autoboot.sh --maker-faire
+```
+
 ## Install
 
 ```bash
-./scripts/autoboot/install.sh
+./scripts/autoboot/install.sh [--maker-faire]
 ```
 
 The installer asks for sudo, then:
 
 - makes `autoboot.sh` executable,
 - writes `/etc/systemd/system/rovers-autoboot.service` with **this**
-  workspace's absolute path and the invoking user,
+  workspace's absolute path, the invoking user, and the selected boot profile,
 - reloads systemd and enables the unit at boot.
 
 Nothing is hardcoded to `/home/rovers`; the same script works on the rover,
@@ -61,3 +82,7 @@ sudo automatically. Re-run `install.sh` to turn autoboot back on.
 | `autoboot.service` | systemd unit template (`@USER@`, `@HOME@`, `@ROS_WS@`, `@AUTOBOOT_ARGS@`) |
 | `install.sh` | Fills in the template and installs the unit |
 | `uninstall.sh` | Stops, disables, and removes the unit |
+
+The Maker Faire profile now ships with the `main` package
+(`src/main/launch/maker_faire_launch.xml`) and is launched as
+`ros2 launch main maker_faire_launch.xml`.
