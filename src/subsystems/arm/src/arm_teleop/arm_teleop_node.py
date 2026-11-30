@@ -1,9 +1,11 @@
 """Normalize arm teleop input into teleop velocity commands.
 
-This node owns the SpaceMouse input semantics: axis signs, deadzone with
-hysteresis, power curve, vector-magnitude limiting, sensitivity, and input
-staleness.  It publishes normalized teleop intent so the arm master and
-route planner never have to know which device produced it.
+This node owns the SpaceMouse input semantics: deadzone with hysteresis,
+power curve, vector-magnitude limiting, sensitivity, and input staleness.
+The basestation applies the physical device's axis signs before the values
+reach ROS, so the sign table here is identity.  It publishes normalized
+teleop intent so the arm master and route planner never have to know which
+device produced it.
 
 The gripper and solenoid are deliberately not handled here.  They belong to
 ``arm_end_effector_node`` and are driven by the basestation's up/down arrow
@@ -77,7 +79,7 @@ TELEOP_QOS = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
 
 
 def normalize(raw_value: float, axis_max: float) -> float:
-    """Clamp one raw HID axis into [-1, 1]."""
+    """Clamp one SpaceMouse axis into [-1, 1]."""
     if axis_max <= 0:
         return 0.0
     return max(-1.0, min(1.0, float(raw_value) / float(axis_max)))

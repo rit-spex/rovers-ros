@@ -453,15 +453,16 @@ METERS_PER_INCH = geometry.METERS_PER_INCH
 SPACEMOUSE_AXIS_NAMES = ("x", "y", "z", "rx", "ry", "rz")
 SPACEMOUSE_AXES_TOPIC = "/BASESTATION/spacemouse/axes"
 
-# Per-axis sign conventions.  +1 = raw HID value used as-is,
-# -1 = raw HID value negated.  Adjust here to match device orientation.
+# Per-axis sign conventions.  The basestation already applies the physical
+# device orientation, so the rover consumes logical axes and the table is
+# intentionally identity.  Adjust only if a new input source is raw.
 AXIS_SIGNS = {
     "x": 1,
-    "y": -1,
-    "z": -1,
+    "y": 1,
+    "z": 1,
     "rx": 1,
-    "ry": -1,
-    "rz": -1,
+    "ry": 1,
+    "rz": 1,
 }
 
 TRANSLATION_SENS = 0.24       # SpaceMouse translation scale [in/unit]

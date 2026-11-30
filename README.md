@@ -19,7 +19,6 @@ src/
     autonomous/        navigation, SLAM, pathfinding
                        (also hosts the vendored joy_tester and
                        pointcloud_to_laserscan tools)
-    inverse_kinematics/ arm inverse kinematics
     sensors/           camera and GPS drivers
     chassis/           drivebase node
     status_led/        status LED heartbeat
@@ -157,10 +156,10 @@ source scripts/source.sh --run
 ```
 
 This starts the real transports (`can_comms`, `xbee`), `basestation_node`,
-`telemetry_uplink_node`, `chassis`, `arm`, `inverse_kinematics`,
-`master_node`, and `status_led`. It expects the CAN interface and the XBee
-radio to be attached; `xbee_node` logs a warning and keeps running if the
-radio is missing, but `can_comms` cannot open `can0` without it.
+`telemetry_uplink_node`, `chassis`, `arm`, `master_node`, and `status_led`.
+It expects the CAN interface and the XBee radio to be attached; `xbee_node`
+logs a warning and keeps running if the radio is missing, but `can_comms`
+cannot open `can0` without it.
 
 ### Simulation
 

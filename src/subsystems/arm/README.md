@@ -469,7 +469,7 @@ Inputs:
 
 | Topic | Type | Notes |
 | --- | --- | --- |
-| `/BASESTATION/spacemouse/axes` | `custom_interfaces/SpaceMouseAxes` | One atomic sample of all six raw HID axes |
+| `/BASESTATION/spacemouse/axes` | `custom_interfaces/SpaceMouseAxes` | One atomic sample of all six logical axes (device signs already applied) |
 
 Outputs:
 
@@ -479,7 +479,7 @@ Outputs:
 
 Shaping is owned by the node and its shared constants:
 
-- Per-axis signs, deadzone with entry hysteresis, and a power curve.
+- Identity per-axis signs (the basestation normalizes device orientation), deadzone with entry hysteresis, and a power curve.
 - A dropout hold bridges brief zero samples; an axis that stops refreshing
   is zeroed after `TELEOP_INPUT_TIMEOUT_SEC`.
 - Linear and angular vectors are scaled to unit magnitude before the
@@ -560,7 +560,7 @@ See `src/simulation/README.md` for the Gazebo stack and topic namespaces.
 - CiA 402 profile settings,
 - CAN command/feedback mappings,
 - control timing (`DT`), teleop rate/timeout, and gripper-jog tuning,
-- SpaceMouse axis names, signs, sensitivity, and input shaping.
+- SpaceMouse axis names, sensitivity, and input shaping (device signs are applied by the basestation).
 
 `arm_sim_node` and the arm nodes both import it as
 `helpers.arm_constants`, so there is no second copy of the calibration.

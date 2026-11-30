@@ -90,12 +90,12 @@ def test_axis_signs_and_sensitivity_convert_to_si_units():
     }))
     translation = TRANSLATION_SENS / DT * METERS_PER_INCH
     assert message.linear_x == pytest.approx(translation)
-    assert message.angular_z == pytest.approx(-ROTATION_SENS / DT)
+    assert message.angular_z == pytest.approx(ROTATION_SENS / DT)
 
-    # A positive raw y value contrasts with the +x axis because y uses a -1
-    # sign.
+    # The basestation owns device orientation, so every axis arrives already
+    # signed and arm teleop consumes it as-is.
     message = _publish(_make_node({"y": RAW_MAX}))
-    assert message.linear_y == pytest.approx(-translation)
+    assert message.linear_y == pytest.approx(translation)
 
 
 def test_diagonal_push_is_scaled_to_unit_magnitude():
@@ -107,9 +107,8 @@ def test_diagonal_push_is_scaled_to_unit_magnitude():
     translation = TRANSLATION_SENS / DT * METERS_PER_INCH
     expected = translation / math.sqrt(3.0)
     assert message.linear_x == pytest.approx(expected)
-    # y and z both use a -1 sign.
-    assert message.linear_y == pytest.approx(-expected)
-    assert message.linear_z == pytest.approx(-expected)
+    assert message.linear_y == pytest.approx(expected)
+    assert message.linear_z == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------
