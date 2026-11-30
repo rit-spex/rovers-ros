@@ -43,6 +43,12 @@ _INFERENCE_LIMITS = (
     (ArmLimitMode.PLANAR, PLANAR_LIMITS),
 )
 
+# Joint limits are inclusive.  A measured angle can land a few ULPs past a
+# limit after the radians <-> ticks conversion (for example a wrist twist
+# reported at exactly +45 deg), and a raw <= comparison then refuses a legal
+# pose.  Compare with a small angular margin so boundary poses are accepted.
+LIMIT_FIT_TOLERANCE_RAD = math.radians(0.05)
+
 
 class ArmPolicy:
     """Own the active limit mode, the observed side, and the joint locks."""
@@ -190,9 +196,15 @@ class ArmPolicy:
 
     @staticmethod
     def _fits(limits, angles):
-        """Return True when every angle is inside ``limits``."""
+        """Return True when every angle is inside ``limits``.
+
+        The limits are inclusive; allow a small margin so an encoder value
+        that rounds just past a hard stop is still treated as legal.
+        """
         return all(
-            lo <= angle <= hi
+            lo - LIMIT_FIT_TOLERANCE_RAD
+            <= angle
+            <= hi + LIMIT_FIT_TOLERANCE_RAD
             for angle, (lo, hi) in zip(angles, limits)
         )
 
@@ -259,7 +271,16 @@ class ArmPolicy:
             return False, "Planar cannot be exited at this pose"
 
         if not self._can_set(PLANAR_LIMITS, angles):
-            return False, "Planar needs base within +/-1 deg"
+            if not self._valid(angles):
+                return False, "Planar needs a complete arm pose"
+            base_lo, base_hi = PLANAR_LIMITS[0]
+            base = angles[0]
+            if not (base_lo - LIMIT_FIT_TOLERANCE_RAD
+                    <= base <= base_hi + LIMIT_FIT_TOLERANCE_RAD):
+                return False, "Planar needs base within +/-1 deg"
+            return False, (
+                "Planar needs shoulder, elbow and wrists inside the planar "
+                "limits")
         self.planar = True
         return True, ""
 

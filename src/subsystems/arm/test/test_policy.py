@@ -50,6 +50,32 @@ def test_planar_requires_the_base_band():
     assert not policy.planar
 
 
+def test_planar_accepts_a_pose_at_the_wrist_stop():
+    # Measured angles round through radians <-> ticks, so a legal pose at
+    # the wrist-twist stop can read a few ULPs past +45 deg.
+    policy = ArmPolicy()
+    angles = [0.0, 0.7018406987190247, -1.1430145502090454,
+              -0.5102038979530334, math.pi / 4 + 2e-8]
+
+    ok, reason = policy.toggle_planar(angles)
+
+    assert ok, reason
+    assert policy.planar
+
+
+def test_planar_rejection_names_the_offending_joint_group():
+    policy = ArmPolicy()
+    angles = [0.0, math.radians(40.0), math.radians(-65.0), 0.0,
+              math.radians(50.0)]
+
+    ok, reason = policy.toggle_planar(angles)
+
+    assert not ok
+    assert "base" not in reason.lower()
+    assert "shoulder" in reason.lower() or "wrists" in reason.lower()
+    assert not policy.planar
+
+
 def test_joint_lock_is_allowed_while_resting_and_blocked_for_zenith_ends():
     policy = ArmPolicy()
 
