@@ -19,6 +19,19 @@
         </joint>
     </xacro:macro>
 
+    <!-- Gripper fingers are position mimics of the servo crank joint.  They
+         deliberately have no command interface; gazebo_ros2_control drives
+         them from arm_gripper_joint.  State interfaces keep the finger
+         positions on the joint-state bus for RViz and diagnostics. -->
+    <xacro:macro name="gripper_mimic_state_joint" params="name">
+        <joint name="${name}">
+            <param name="mimic">arm_gripper_joint</param>
+            <param name="multiplier">${gripper_finger_closing_ratio}</param>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+        </joint>
+    </xacro:macro>
+
     <ros2_control name="GazeboSystem" type="system">
         <hardware>
             <plugin>gazebo_ros2_control/GazeboSystem</plugin>
@@ -75,6 +88,12 @@
                 name="arm_wrist_twist_joint" initial_value="0.0"/>
             <xacro:arm_control_joint
                 name="arm_gripper_joint" initial_value="0.0"/>
+            <xacro:gripper_mimic_state_joint
+                name="arm_gripper_finger_0_joint"/>
+            <xacro:gripper_mimic_state_joint
+                name="arm_gripper_finger_1_joint"/>
+            <xacro:gripper_mimic_state_joint
+                name="arm_gripper_finger_2_joint"/>
         </xacro:if>
 
     </ros2_control>

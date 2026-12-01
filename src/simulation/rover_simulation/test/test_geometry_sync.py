@@ -99,6 +99,10 @@ def test_arm_links_are_weightless_in_gazebo():
         "arm_tool_shaft_link",
         "arm_tool_link",
         "arm_gripper_link",
+        "arm_gripper_crank_link",
+        "arm_gripper_finger_0_link",
+        "arm_gripper_finger_1_link",
+        "arm_gripper_finger_2_link",
     }
     disabled = set()
     for gazebo in root.findall("gazebo"):
@@ -701,18 +705,19 @@ def _link_visuals(link, mirror_y=False):
     return signature
 
 
-def test_arm_base_is_forward_clear_of_the_rear_masts():
-    """The arm mount sits ahead of both rear masts, not over them."""
+def test_arm_base_is_centered_on_the_chassis_top():
+    """The arm mounts at the centre of the chassis top surface."""
     root = _processed_urdf()
     mount_xyz, _ = _xyz_rpy(
         root.find("joint[@name='arm_base_mount_joint']"))
     chassis_box = root.find("link[@name='chassis']/visual/geometry/box")
-    chassis_length = float(chassis_box.attrib["size"].split()[0])
+    chassis_size = [float(v) for v in chassis_box.attrib["size"].split()]
 
-    assert mount_xyz[0] == pytest.approx(chassis_length * 0.25)
+    assert mount_xyz[0] == pytest.approx(0.0)
     assert mount_xyz[1] == pytest.approx(0.0)
-    assert mount_xyz[0] > 0.0
+    assert mount_xyz[2] == pytest.approx(chassis_size[2] / 2.0)
 
+    # Even at centre, the yaw hub clears both rear masts.
     yaw_hub = root.find("link[@name='arm_yaw_link']/visual/geometry/cylinder")
     yaw_radius = float(yaw_hub.attrib["radius"])
     for mast in ("camera_mast", "gps_mast"):
@@ -797,6 +802,40 @@ def test_forearm_parallel_bars_are_capped_at_the_wrist():
     assert size[2] >= 2.0 * max(bar_offsets)
 
 
+def test_gripper_fingers_close_instead_of_rotating_the_body():
+    """Gripper travel is 0 open / 90 deg closed; only the fingers move."""
+    root = _processed_urdf()
+
+    mount = root.find("joint[@name='arm_gripper_mount_joint']")
+    assert mount is not None, "gripper palm mount"
+    assert mount.attrib["type"] == "fixed"
+    assert mount.find("parent").attrib["link"] == "arm_tool_link"
+    assert mount.find("child").attrib["link"] == "arm_gripper_link"
+
+    actuator = root.find("joint[@name='arm_gripper_joint']")
+    assert actuator is not None, "gripper actuator"
+    assert actuator.attrib["type"] == "revolute"
+    assert actuator.find("parent").attrib["link"] == "arm_gripper_link"
+    assert actuator.find("child").attrib["link"] == "arm_gripper_crank_link"
+    limit = actuator.find("limit")
+    assert float(limit.attrib["lower"]) == pytest.approx(0.0)
+    assert float(limit.attrib["upper"]) == pytest.approx(math.pi / 2)
+
+    for index in range(3):
+        name = f"arm_gripper_finger_{index}_joint"
+        joint = root.find(f"joint[@name='{name}']")
+        assert joint is not None, name
+        assert joint.attrib["type"] == "revolute"
+        assert joint.find("parent").attrib["link"] == "arm_gripper_link"
+        assert joint.find("child").attrib["link"] == \
+            f"arm_gripper_finger_{index}_link"
+        mimic = joint.find("mimic")
+        assert mimic is not None, name
+        assert mimic.attrib["joint"] == "arm_gripper_joint", name
+        assert float(mimic.attrib["multiplier"]) == pytest.approx(0.30), name
+        assert joint.find("child").attrib["link"] != "arm_gripper_link"
+
+
 def test_simulated_masses_match_the_hardware_budget():
     """Gazebo must use the 30 kg body / 4-4-4-5 kg arm mass budget."""
     root = _processed_urdf()
@@ -820,6 +859,10 @@ def test_simulated_masses_match_the_hardware_budget():
             "arm_tool_shaft_link",
             "arm_tool_link",
             "arm_gripper_link",
+            "arm_gripper_crank_link",
+            "arm_gripper_finger_0_link",
+            "arm_gripper_finger_1_link",
+            "arm_gripper_finger_2_link",
         ),
     }
     expected_group_mass = {
