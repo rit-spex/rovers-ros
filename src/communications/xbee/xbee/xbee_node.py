@@ -1,7 +1,9 @@
 import rclpy
 from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from rclpy.publisher import Publisher
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import UInt8MultiArray
 from digi.xbee.devices import (
     RemoteXBeeDevice,
@@ -28,7 +30,12 @@ class Xbee(Node):
         self.__port = "/dev/ttyUSB0"
         self.__baud_rate = 230400
         self.__xbee_device = XBeeDevice(self.__port, self.__baud_rate)
+        self.__publisher = self.create_publisher(
+            UInt8MultiArray, "/XBEE/MESSAGES",
+            QoSProfile(depth=10,
+                       reliability=ReliabilityPolicy.BEST_EFFORT))
         self.__remote_xbee = None
+        self.__shutting_down = False
         self.__publisher = self.create_publisher(
             UInt8MultiArray, "/XBEE/MESSAGES/RX", 10
         )
@@ -37,6 +44,9 @@ class Xbee(Node):
         )
 
     def read_data(self, message) -> None:
+        """Publish one radio frame unless the node is shutting down."""
+        if self.__shutting_down or not rclpy.ok():
+            return
         try:
             # message = self.__xbee_device.read_data(0.0004)
             if message is None:
@@ -46,7 +56,10 @@ class Xbee(Node):
             self.__remote_xbee = message.remote_device
             self.publish_data(list(message.data))
         except Exception as e:
-            self.get_logger().info(f"failed to read data {e}")
+            # The device callback runs on a driver thread and can race with
+            # interpreter/context teardown; do not log into a dead context.
+            if not self.__shutting_down and rclpy.ok():
+                self.get_logger().info(f"failed to read data {e}")
             return
 
     def send_msg(self, msg: UInt8MultiArray) -> None:
@@ -66,7 +79,11 @@ class Xbee(Node):
 
         try:
             message_bytes = bytes(msg.data)
-            self.__xbee_device.send_data(self.__remote_xbee, message_bytes)
+            # Non-blocking: the blocking send waits for the radio's transmit
+            # status, which can take seconds on a congested link.  While it
+            # waited, this node's subscription queue overflowed and telemetry
+            # was dropped.  The streams are loss tolerant, so do not wait.
+            self.__xbee_device.send_data_async(self.__remote_xbee, message_bytes)
             self.get_logger().debug(f"sent data, {msg.data}")
 
         except ValueError as e:
@@ -93,31 +110,47 @@ class Xbee(Node):
 
         self.__xbee_device.add_data_received_callback(self.read_data)
 
-        # try:
-        #     while rclpy.ok():
-        #         data = self.read_data()
-        #         if data is None:
-        #             self.get_logger().info("message was none")
-        #             break
-        #         if len(data) == 0:
-        #             continue
-        # finally:
-        #     try:
-        #         self.__xbee_device.close()
-        #     except Exception:
-        #         pass
+    def shutdown(self) -> None:
+        """Stop the radio callback and close the device during teardown."""
+        self.__shutting_down = True
+        try:
+            if self.__xbee_device.is_open():
+                try:
+                    self.__xbee_device.del_data_received_callback(
+                        self.read_data)
+                except Exception:
+                    # Older digi-xbee versions may not have the callback
+                    # registered under the same bound method.
+                    pass
+                self.__xbee_device.close()
+        except Exception as exc:
+            if rclpy.ok():
+                self.get_logger().warning(
+                    f"failed to close xbee device: {exc}")
 
 
 def main() -> None:
-    rclpy.init()
-    xbee = Xbee()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
+    node = None
     try:
-        xbee.run()
+        node = Xbee()
+        node.run()
+        # Spin inside the try: Ctrl-C and SIGINT arrive here, and the other
+        # other nodes handle them without a traceback.
+        rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
-    except Exception as exc:
-        xbee.get_logger().error(f"xbee node failed: {exc}")
-    rclpy.spin(xbee)
+    finally:
+        if node is not None:
+            try:
+                node.shutdown()
+            except Exception:
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":
