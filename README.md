@@ -118,18 +118,25 @@ telemetry frames encoded for the basestation.
 
 ## Building
 
-ROS 2 Humble is required. From the workspace root:
-
-```bash
-colcon build --symlink-install
-source scripts/source.sh
-```
-
-Or do both with:
+ROS 2 Humble is required. From the workspace root, source the environment
+first, then build:
 
 ```bash
 source scripts/source.sh --build
 ```
+
+That sources ROS 2 and the overlay and then runs `colcon build
+--symlink-install`. To do the steps by hand:
+
+```bash
+source /opt/ros/humble/setup.bash   # setup.zsh in zsh, never setup.bash
+colcon build --symlink-install
+source scripts/source.sh
+```
+
+Source ROS 2 before `colcon build`. Building in a shell that only has the
+workspace overlay sourced fails with `No 'rosidl_typesupport_c' found`,
+because the ament index cannot see the ROS underlay.
 
 `--symlink-install` is what the helper scripts use; it keeps Python package
 files live-linked so source edits do not require a rebuild. `scripts/source.sh`
@@ -150,10 +157,15 @@ source scripts/source.sh --run
 ```
 
 This starts the real transports (`can_comms`, `xbee`), `basestation_node`,
-`telemetry_uplink_node`, `chassis`, `arm`, `inverse_kinematics`,
-`master_node`, and `status_led`. It expects the CAN interface and the XBee
-radio to be attached; `xbee_node` logs a warning and keeps running if the
-radio is missing, but `can_comms` cannot open `can0` without it.
+`telemetry_uplink_node`, `chassis`, `arm`, `master_node`, and `status_led`.
+It expects the CAN interface and the XBee radio to be attached; `xbee_node`
+logs a warning and keeps running if the radio is missing, but `can_comms`
+cannot open `can0` without it.
+
+`--run` clears a previous rover/simulation stack first. If the autoboot
+service is active it is stopped (the unit stays enabled for the next boot),
+then this workspace's nodes and Gazebo processes are terminated before the
+new launch starts.
 
 ### Simulation
 

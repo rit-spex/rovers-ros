@@ -41,6 +41,35 @@ sudo systemctl disable rovers-autoboot.service   # do not start at boot
 
 Re-run `install.sh` after moving the workspace or changing users.
 
+## Manual launch while autoboot is active
+
+Two stacks fight over the status LED GPIO lines
+(`OSError: [Errno 16] Device or resource busy`), CAN, and the XBee radio, so
+`source scripts/source.sh --run` stops the service automatically:
+
+```bash
+source scripts/source.sh --run
+```
+
+It leaves `rovers-autoboot.service` **enabled**, so autostart still happens on
+the next boot. When the manual stack exits, restart the service with:
+
+```bash
+sudo systemctl start rovers-autoboot.service
+```
+
+If passwordless sudo is not configured, `--run` prompts for the password when
+run interactively; otherwise it prints the `systemctl stop` command and
+refuses to start a second stack. Set `ROVER_ALLOW_DUPLICATE_LAUNCH=1` only
+when a duplicate is deliberate.
+
+Stop the service yourself if you prefer:
+
+```bash
+sudo systemctl stop rovers-autoboot.service
+source scripts/source.sh --run
+```
+
 ## Disable
 
 | Goal | Command |
