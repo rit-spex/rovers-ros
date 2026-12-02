@@ -6,6 +6,7 @@ Helper scripts for building, sourcing, and running the rover workspace.
 |---|---|
 | `source.sh` | Source ROS 2, the workspace overlay, and the workspace `.venv` (created/installed by default) |
 | `common.sh` | Shared paths, build helpers, and process cleanup (source only) |
+| `stop_stack.sh` | Stop this workspace's rover/simulation processes (keeps the external basestation) |
 | `sim.sh` | Start/stop the simulation, run the rover stack headless, or open the RViz view |
 | `restart_gazebo.sh` | Rebuild and restart Gazebo + rover stack (used by the GUI panel) |
 | `autoboot/install.sh` | Install the systemd unit that launches the rover stack at boot (`--maker-faire` adds the simulated Teensy) |
@@ -25,7 +26,7 @@ source scripts/source.sh --build
 # (skips Gazebo and pointcloud)
 source scripts/source.sh --arm
 
-# Source, then launch the real rover stack
+# Source, then stop any previous stack and launch the real rover
 source scripts/source.sh --run
 
 # Both
@@ -63,8 +64,18 @@ warning and starts the basestation anyway so the failure remains visible.
 refreshes the overlay. `source.sh --arm` implies `--build` but skips the
 simulation-heavy packages (`rover_simulation`, `gazebo_sim_control`, and
 `pointcloud_to_laserscan`), so an arm/hardware rebuild does not touch Gazebo or
-pointcloud. `source.sh --run` runs
+pointcloud. `source.sh --run` first stops `rovers-autoboot.service` if it is active and
+then runs `stop_stack.sh` to clear this workspace's previous rover/simulation
+processes (including Gazebo), so a stale stack cannot hold the status LED GPIO
+lines, CAN interface, or XBee radio. It then runs
 `ros2 launch main main_launch.xml`. If the build fails, `--run` is skipped.
+The autoboot unit is left enabled for the next boot; restart it with
+`sudo systemctl start rovers-autoboot.service`. Set
+`ROVER_ALLOW_DUPLICATE_LAUNCH=1` to skip both the stop and the cleanup.
+
+`source.sh --build` stops before colcon if the ament index cannot see the
+underlay, so the `rosidl_typesupport_c` failure is reported directly instead
+of once per affected package.
 
 `restart_gazebo.sh` is what the in-Gazebo Simulation Control panel calls. It
 rebuilds the sim packages, stops the Gazebo GUI and rover stack, then starts
@@ -78,11 +89,13 @@ them again. The external basestation process is left running.
 | `ROVER_VENV` | `$ROS_WS/.venv` | Python venv location |
 | `ROVER_VENV_CREATE` | `1` | Create the venv when missing; set `0` to skip |
 | `ROVER_VENV_INSTALL` | `1` | Install `requirements.txt` when modules are missing; `force` retries |
+| `ROVER_VENV_ACTIVATE` | `1` | Activate the workspace venv; set `0` to keep the system `python3` and only add its `site-packages` to `PYTHONPATH` |
 | `ROS_WS` | directory containing `scripts/` | Rover workspace root |
 | `BASE_WS` | `$ROS_WS/../rovers-basestation` | Basestation workspace |
 | `WORLD` | `empty.world` | World file in `rover_simulation/worlds/` |
 | `ROBOT_CONFIG` | saved config, else `arm_drivebase` | Build selection |
 | `ROVER_READY_TIMEOUT_SEC` | `90` | Max basestation wait for the rover stack |
+| `ROVER_ALLOW_DUPLICATE_LAUNCH` | `0` | Set `1` to let `--run` launch without stopping autoboot or previous processes |
 | `SIM_STATE_DIR` | `${XDG_RUNTIME_DIR:-/tmp}/rovers-sim` | Tab state and logs |
 
 `source.sh` also appends the venv's `site-packages` directories to
@@ -90,6 +103,16 @@ them again. The external basestation process is left running.
 activation alone does not make them use the venv interpreter; this keeps
 `ros2 launch` nodes able to import pip-installed modules such as `can` and
 `digi.xbee`.
+
+If a venv is already active when `source.sh` is sourced, it is dropped in
+favour of the workspace venv so `python3`/`colcon` cannot be shadowed by
+another environment. A workspace venv created without
+`--system-site-packages` is **not activated**: the script keeps the system
+`python3` for ROS/colcon and only appends the venv's packages to
+`PYTHONPATH`. This avoids the `rosidl_typesupport_c`/`std_msgs` CMake failures
+that an isolated venv causes. Recreate it with
+`python3 -m venv --system-site-packages .venv` to get normal activation, or
+set `ROVER_VENV_ACTIVATE=0` to opt out without recreating it.
 
 ## CAN permissions
 
@@ -103,6 +126,41 @@ requires root. Install the one-time rule:
 This writes `/etc/sudoers.d/rovers-can` allowing only
 `ip link set can0 ...` for the invoking user. `reset_can.zsh` then uses
 `sudo -n`, so autoboot never blocks on a password prompt.
+
+## `No 'rosidl_typesupport_c' found`
+
+This CMake error means the ament index cannot see the ROS 2 underlay. The
+usual cause is sourcing `setup.bash` from zsh: `BASH_SOURCE` is empty there,
+so the setup script registers the current directory as its prefix instead of
+`/opt/ros/humble`. CMake can still find `ament_cmake`, but not
+`rosidl_typesupport_c`:
+
+```text
+CMake Error at /opt/ros/humble/share/rosidl_typesupport_c/cmake/get_used_typesupports.cmake:35 (message):
+  No 'rosidl_typesupport_c' found
+```
+
+`source.sh` checks `AMENT_PREFIX_PATH` after sourcing ROS, appends the real
+underlay prefix when it is missing, and warns if the underlay has no
+`rosidl_typesupport_c`/`rosidl_typesupport_cpp` index entries. In a fresh
+zsh use the zsh flavour, or let the script pick it:
+
+```zsh
+source /opt/ros/humble/setup.zsh
+# or
+source scripts/source.sh
+```
+
+If the warning says the underlay itself is missing the package:
+
+```bash
+sudo apt install ros-humble-rosidl-typesupport-c \
+                 ros-humble-rosidl-typesupport-cpp
+```
+
+An isolated Python venv produces the same error (`em`/`rosidl` imports from
+the wrong interpreter), so keep the system `python3` for colcon as described
+under Environment variables.
 
 ## Stale build caches
 

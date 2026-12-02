@@ -49,6 +49,25 @@ SIM_STACK_PATTERNS=(
     "$ROS_WS/install/"
 )
 
+# Everything this workspace runs, real or simulated, including Gazebo. Used by
+# stop_stack.sh before a fresh manual launch. The external basestation
+# (`python -m basestation`) is deliberately not included: it lives in the
+# basestation workspace and should keep running.
+STACK_PATTERNS=(
+    "ros2 launch main main_launch.xml"
+    "ros2 launch rover_simulation launch_sim.launch.py"
+    "ros2 launch rover_simulation simulation_launch.xml"
+    "armSimulator4\\.py"
+    "gz sim"
+    "gzserver"
+    "gzclient"
+    "robot_state_publisher"
+    "static_transform_publisher"
+    "pointcloud_to_laserscan"
+    "controller_manager/spawner"
+    "$ROS_WS/install/"
+)
+
 load_robot_config() {
     if [ -z "${ROBOT_CONFIG:-}" ] && [ -f "$CONFIG_FILE" ]; then
         IFS= read -r ROBOT_CONFIG <"$CONFIG_FILE" || true

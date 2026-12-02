@@ -6,7 +6,8 @@
 #   source scripts/source.sh --arm        # environment, then rebuild the
 #                                         #   arm/hardware packages only
 #                                         #   (skips Gazebo and pointcloud)
-#   source scripts/source.sh --run        # environment, then launch main
+#   source scripts/source.sh --run        # environment, stop any previous
+#                                         #   stack, then launch main
 #   source scripts/source.sh --build --run
 #
 # Works from any directory. Sources ROS 2, the colcon overlay, and the
@@ -165,6 +166,61 @@ if ! _safe_source "$_ros_setup"; then
     return 1 2>/dev/null || exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# Validate the ROS 2 underlay.
+#
+# Sourcing the wrong setup flavour in zsh (setup.bash instead of setup.zsh)
+# leaves AMENT_PREFIX_PATH pointing at the current directory instead of the
+# ROS install: BASH_SOURCE is empty in zsh, so setup.bash resolves its own
+# prefix from ".". CMake can still find ament_cmake through the dependency
+# prefixes colcon supplies, but the ament index never sees the underlay and
+# the build fails with:
+#
+#   CMake Error at .../get_used_typesupports.cmake:35 (message):
+#     No 'rosidl_typesupport_c' found
+#
+# Repair AMENT_PREFIX_PATH for this shell and report a missing typesupport
+# package before colcon has a chance to fail with that cryptic error.
+# ---------------------------------------------------------------------------
+_ros_prefix="$(cd "$(dirname "$_ros_setup")" >/dev/null 2>&1 && pwd -P)"
+_typesupport_missing=0
+if [ -n "$_ros_prefix" ]; then
+    _ros_in_ament=0
+    case ":${AMENT_PREFIX_PATH:-}:" in
+        *":$_ros_prefix:"*) _ros_in_ament=1 ;;
+    esac
+    if [ "$_ros_in_ament" = "0" ]; then
+        export AMENT_PREFIX_PATH="${AMENT_PREFIX_PATH:+$AMENT_PREFIX_PATH:}$_ros_prefix"
+        echo "[!] $_ros_setup did not add its prefix to AMENT_PREFIX_PATH." >&2
+        echo "    In zsh, source setup.zsh (setup.bash uses BASH_SOURCE)." >&2
+        echo "    Added $_ros_prefix so colcon can see the ament index." >&2
+    fi
+
+    for _typesupport in rosidl_typesupport_c rosidl_typesupport_cpp; do
+        # Scan every ament prefix without relying on word splitting: zsh does
+        # not split unquoted expansions, so a plain ``for $AMENT_PREFIX_PATH``
+        # would treat the whole colon-separated string as one path.
+        _typesupport_found="$(
+            printf '%s\n' "${AMENT_PREFIX_PATH:-}" | tr ':' '\n' |
+            while IFS= read -r _prefix; do
+                [ -n "$_prefix" ] || continue
+                _index="$_prefix/share/ament_index/resource_index/$_typesupport"
+                [ -d "$_index" ] || continue
+                if [ -n "$(find "$_index" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+                    echo 1
+                    break
+                fi
+            done
+        )"
+        if [ "$_typesupport_found" != "1" ]; then
+            _typesupport_missing=1
+            echo "[!] No $_typesupport in AMENT_PREFIX_PATH ($AMENT_PREFIX_PATH)." >&2
+            echo "    colcon would fail with: No '$_typesupport' found" >&2
+            echo "    Install: sudo apt install ros-${ROS_DISTRO:-humble}-${_typesupport//_/-}" >&2
+        fi
+    done
+fi
+
 _loaded="ROS 2 (${ROS_DISTRO:-unknown})"
 _build_info=""
 _overlay=""
@@ -233,6 +289,13 @@ fi
 #   ROVER_VENV_CREATE=0  do not create it when missing
 #   ROVER_VENV_INSTALL=0 do not install requirements.txt into it
 #   ROVER_VENV_CHECK=0   skip the import probe (faster sourcing)
+#   ROVER_VENV_ACTIVATE=0 keep the system python3 for ROS/colcon and only
+#                        add the venv's site-packages to PYTHONPATH
+#
+# An isolated venv (created without --system-site-packages) is never
+# activated: it cannot see ROS 2's Python packages, so keeping the system
+# python3 avoids breaking rosidl/colcon builds. Its site-packages are still
+# appended for nodes that need pip-installed modules.
 #
 # Creation and dependency installation are on by default: a checked-out
 # workspace should come up with the same interpreter whether or not someone
@@ -287,6 +350,16 @@ if [ -f "$_venv/bin/activate" ]; then
     case "$_host_arch" in arm64) _host_arch=aarch64 ;; amd64) _host_arch=x86_64 ;; esac
     case "$_venv_arch" in arm64) _venv_arch=aarch64 ;; amd64) _venv_arch=x86_64 ;; esac
 
+    # A venv created without --system-site-packages cannot see ROS 2's
+    # Python packages. Activating it makes python3 (and sometimes colcon)
+    # resolve into an environment where rosidl_typesupport_c and friends are
+    # missing, which surfaces as a CMake configuration failure. Keep the
+    # system interpreter in that case and only add the venv packages to
+    # PYTHONPATH below.
+    _venv_system_sites="$(sed -n 's/^include-system-site-packages *= *//p' "$_venv/pyvenv.cfg" 2>/dev/null)"
+    _venv_isolated=0
+    [ "$_venv_system_sites" = "false" ] && _venv_isolated=1
+
     if [ -z "$_venv_info" ]; then
         echo "[!] $_venv/bin/python is not runnable; skipping venv activation." >&2
         echo "    Recreate it: rm -rf $_venv && python3 -m venv --system-site-packages $_venv" >&2
@@ -302,24 +375,44 @@ if [ -f "$_venv/bin/activate" ]; then
             echo "    rm -rf $_venv && python3 -m venv --system-site-packages $_venv" >&2
         fi
 
-        if [ -n "$_active_real" ] && [ "$_active_real" = "$_venv_real" ]; then
+        if [ "$_venv_isolated" = "1" ]; then
+            echo "[!] $_venv was created without system site packages;" >&2
+            echo "    keeping the system python3 for ROS/colcon and adding" >&2
+            echo "    the venv site-packages to PYTHONPATH instead." >&2
+            echo "    To activate it normally, recreate with:" >&2
+            echo "    rm -rf $_venv && python3 -m venv --system-site-packages $_venv" >&2
+        fi
+
+        _venv_activate=1
+        if [ "$_venv_isolated" = "1" ] || [ "${ROVER_VENV_ACTIVATE:-1}" = "0" ]; then
+            _venv_activate=0
+        fi
+
+        if [ "$_venv_activate" = "1" ] && [ -n "$_active_real" ] \
+                && [ "$_active_real" = "$_venv_real" ]; then
             # Already active; still re-check the paths below.
             _loaded="$_loaded + .venv"
         else
-            # Deactivate any other venv first, so PATH does not accumulate a
+            # Drop any other venv first, so PATH does not accumulate a
             # stack of environments when the script is sourced repeatedly.
+            # Also drop the workspace venv when we deliberately keep the
+            # system interpreter.
             if [ -n "${VIRTUAL_ENV:-}" ] && command -v deactivate >/dev/null 2>&1; then
                 deactivate
             fi
 
-            # shellcheck disable=SC1091
-            if _safe_source "$_venv/bin/activate"; then
-                # zsh caches command paths; point python3 at the venv
-                rehash 2>/dev/null || hash -r 2>/dev/null || true
-                _loaded="$_loaded + .venv"
+            if [ "$_venv_activate" = "1" ]; then
+                # shellcheck disable=SC1091
+                if _safe_source "$_venv/bin/activate"; then
+                    # zsh caches command paths; point python3 at the venv
+                    rehash 2>/dev/null || hash -r 2>/dev/null || true
+                    _loaded="$_loaded + .venv"
+                else
+                    echo "[!] Could not activate $_venv" >&2
+                    _venv_py=""
+                fi
             else
-                echo "[!] Could not activate $_venv" >&2
-                _venv_py=""
+                _loaded="$_loaded + .venv (paths only)"
             fi
         fi
 
@@ -343,7 +436,8 @@ if [ -f "$_venv/bin/activate" ]; then
 
             # Make sure the active python3 really is the venv's interpreter.
             _py_bin="$(command -v python3 2>/dev/null)"
-            if [ -n "$_py_bin" ] && [ -n "$_venv_real" ]; then
+            if [ "$_venv_activate" = "1" ] && [ -n "$_py_bin" ] \
+                    && [ -n "$_venv_real" ]; then
                 _py_real="$(cd "$(dirname "$_py_bin")" >/dev/null 2>&1 && pwd -P)/$(basename "$_py_bin")"
                 case "$_py_real" in
                     "$_venv_real"/*) ;;
@@ -408,6 +502,13 @@ print(" ".join(missing))
             fi
         fi
     fi
+else
+    # No usable workspace venv: never let an unrelated venv shadow ROS 2's
+    # system python3/colcon.
+    if [ -n "${VIRTUAL_ENV:-}" ] && command -v deactivate >/dev/null 2>&1; then
+        echo "[+] Deactivating $VIRTUAL_ENV so ROS 2 uses its system Python." >&2
+        deactivate
+    fi
 fi
 
 # Drop entries that point at deleted prefix directories.  Deleting
@@ -419,6 +520,13 @@ _prune_prefix_paths() {
     _prune_var="$1"
     eval "_prune_value=\${$_prune_var:-}"
     [ -n "$_prune_value" ] || return 0
+
+    # zsh does not split unquoted expansions on IFS unless SH_WORD_SPLIT is
+    # enabled. Without this the loop below sees the whole "a:b:c" string as a
+    # single entry, fails the directory test, and exports an empty path.
+    if [ -n "${ZSH_VERSION:-}" ]; then
+        setopt local_options shwordsplit
+    fi
 
     _prune_noglob=0
     case "$-" in *f*) _prune_noglob=1 ;; esac
@@ -463,7 +571,7 @@ printf '|  %-46s [\033[1;32m✓\033[0m] |\n' "Workspace   |  $(_short "$_ws_dir"
 printf '|  %-46s [\033[1;32m✓\033[0m] |\n' "ROS 2       |  $(_short "$_ros_setup")"
 printf '|  Last build  |  %-46s |\n' "${_build_info:-$'\033[1;31mNot built yet\033[0m'}"
 echo $'|\033[1;38;5;208m============ Rover ROS2 Useful Commands =============\033[0m|'
-echo '|  Build       |  colcon build --symlink-install      |'
+echo '|  Build       |  source scripts/source.sh --build    |'
 echo '|  Launch      |  ros2 launch main main_launch.xml    |'
 echo '|  Run Node    |  ros2 run <pkg> <executable>         |'
 echo '|  List Nodes  |  ros2 node list                      |'
@@ -476,9 +584,13 @@ echo ''
 # Optional actions
 # ---------------------------------------------------------------------------
 if [ "$_source_build" = "1" ]; then
-    if ! command -v colcon >/dev/null 2>&1; then
+    _source_build_ok=0
+    if [ "${_typesupport_missing:-0}" = "1" ]; then
+        echo "[!] Not running colcon: the ament index cannot see the ROS 2" >&2
+        echo "    underlay, so every package that uses rosidl would fail." >&2
+        echo "    Fix the warnings above, then build again." >&2
+    elif ! command -v colcon >/dev/null 2>&1; then
         echo "[!] colcon not found; cannot build." >&2
-        _source_build_ok=0
     else
         _source_build_ok=1
         if [ "$_source_arm" = "1" ]; then
@@ -521,19 +633,70 @@ if [ "$_source_build" = "1" ]; then
 fi
 
 if [ "$_source_run" = "1" ]; then
+    _source_stopped_autoboot=0
+
+    _stop_autoboot_for_manual_launch() {
+        command -v systemctl >/dev/null 2>&1 || return 0
+        systemctl is-active --quiet rovers-autoboot.service 2>/dev/null \
+            || return 0
+        echo "[+] Stopping rovers-autoboot.service (unit stays enabled)..."
+        if [ "$(id -u 2>/dev/null)" = "0" ]; then
+            if systemctl stop rovers-autoboot.service; then
+                _source_stopped_autoboot=1
+                return 0
+            fi
+        elif command -v sudo >/dev/null 2>&1; then
+            if sudo -n systemctl stop rovers-autoboot.service 2>/dev/null; then
+                _source_stopped_autoboot=1
+                return 0
+            fi
+            if [ -t 0 ] || [ -t 2 ]; then
+                if sudo systemctl stop rovers-autoboot.service; then
+                    _source_stopped_autoboot=1
+                    return 0
+                fi
+            fi
+        fi
+        echo "[!] Could not stop rovers-autoboot.service." >&2
+        echo "    Run: sudo systemctl stop rovers-autoboot.service" >&2
+        echo "    Then retry. The unit stays enabled either way." >&2
+        return 1
+    }
+
     if [ "${_source_build_ok:-1}" != "1" ]; then
         echo "[!] Skipping launch because the build failed." >&2
     elif ! command -v ros2 >/dev/null 2>&1; then
         echo "[!] ros2 not found; cannot launch main." >&2
     else
-        echo "[+] Launching main..."
-        ros2 launch main main_launch.xml
+        _source_can_launch=1
+        if [ "${ROVER_ALLOW_DUPLICATE_LAUNCH:-0}" != "1" ]; then
+            _stop_autoboot_for_manual_launch || _source_can_launch=0
+            if [ "$_source_can_launch" = "1" ] \
+                    && [ -x "$_ws_dir/scripts/stop_stack.sh" ]; then
+                bash "$_ws_dir/scripts/stop_stack.sh" || \
+                    echo "[!] Could not clear every previous process." >&2
+            fi
+        fi
+        if [ "$_source_can_launch" = "1" ]; then
+            echo "[+] Launching main..."
+            ros2 launch main main_launch.xml
+            if [ "$_source_stopped_autoboot" = "1" ]; then
+                echo "[+] Manual stack exited. Autoboot is still enabled and"
+                echo "    will start on the next boot. Restart it now with:"
+                echo "    sudo systemctl start rovers-autoboot.service"
+            fi
+        fi
     fi
+
+    unset -f _stop_autoboot_for_manual_launch 2>/dev/null || true
 fi
 
 unset _ws_src _ws_dir _ros_setup _cand _resolved _overlay _loaded _build_ref _build_epoch _build_time _diff _ago _build_info
 unset _venv _venv_py _venv_real _active_real _py_bin _py_real
-unset _ros_prefix _ros_py_ver _venv_info _venv_ver _venv_arch _host_arch
+unset _venv_isolated _venv_activate _venv_system_sites
+unset _ros_prefix _ros_in_ament _typesupport _typesupport_found
+unset _typesupport_missing
+unset _ros_py_ver _venv_info _venv_ver _venv_arch _host_arch
 unset _venv_missing _shell_kind _venv_fresh _venv_install
 unset _venv_req _venv_stamp _venv_hash _venv_stamp_hash
 unset _venv_site _venv_plat _venv_lib
@@ -541,4 +704,5 @@ unset _ss_nounset _ss_rc
 unset _prune_var _prune_value _prune_noglob _prune_old_ifs _prune_result
 unset _prune_entry
 unset _source_arg _source_build _source_run _source_arm _source_build_ok
+unset _source_stopped_autoboot _source_can_launch
 unset -f _short _resolve_setup _prune_prefix_paths _safe_source 2>/dev/null || true
