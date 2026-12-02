@@ -1,0 +1,177 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro"  name="robot">
+
+    <!-- Camera mast.  The CAD mounts the tall camera mast on the rear-left
+         corner of the chassis (negative X, positive Y), with the pan-tilt
+         camera on top.  A shorter GPS/comms mast sits on the rear-right
+         corner (negative X, negative Y).  Both are real links so they are
+         physically connected to the chassis instead of floating in mid
+         air.  The camera joint sits exactly on the tall mast top surface.
+
+         Heights are measured from the chassis top.  The original camera
+         pose was 0.6858 m above the chassis centre (0.5923 m above its top
+         surface), so the mast keeps that camera height unchanged. -->
+    <xacro:property name="camera_mast_x" value="-0.190"/>
+    <xacro:property name="camera_mast_y" value="0.100"/>
+    <xacro:property name="camera_mast_height" value="0.5923"/>
+    <xacro:property name="camera_mast_radius" value="0.020"/>
+    <xacro:property name="camera_mast_base_size" value="0.090"/>
+
+    <xacro:property name="gps_mast_x" value="-0.190"/>
+    <xacro:property name="gps_mast_y" value="-0.100"/>
+    <xacro:property name="gps_mast_height" value="0.250"/>
+    <xacro:property name="gps_mast_radius" value="0.012"/>
+    <xacro:property name="gps_mast_base_size" value="0.050"/>
+
+    <joint name="camera_mast_joint" type="fixed">
+        <parent link="chassis"/>
+        <child link="camera_mast_link"/>
+        <origin xyz="${camera_mast_x} ${camera_mast_y}
+                     ${chassis_size_z / 2.0}" rpy="0 0 0"/>
+    </joint>
+
+    <link name="camera_mast_link">
+        <!-- Base plate bolted to the chassis top. -->
+        <visual>
+            <origin xyz="0 0 0.006" rpy="0 0 0"/>
+            <geometry>
+                <box size="${camera_mast_base_size}
+                           ${camera_mast_base_size} 0.012"/>
+            </geometry>
+            <material name="black"/>
+        </visual>
+        <!-- Tall vertical mast. -->
+        <visual>
+            <origin xyz="0 0 ${camera_mast_height / 2.0}" rpy="0 0 0"/>
+            <geometry>
+                <cylinder radius="${camera_mast_radius}"
+                          length="${camera_mast_height}"/>
+            </geometry>
+            <material name="chassis_gray"/>
+        </visual>
+        <!-- Pan-tilt head just under the camera. -->
+        <visual>
+            <origin xyz="0 0 ${camera_mast_height - 0.050}" rpy="0 0 0"/>
+            <geometry>
+                <box size="0.070 0.070 0.030"/>
+            </geometry>
+            <material name="black"/>
+        </visual>
+        <collision>
+            <origin xyz="0 0 ${camera_mast_height / 2.0}" rpy="0 0 0"/>
+            <geometry>
+                <cylinder radius="${camera_mast_radius}"
+                          length="${camera_mast_height}"/>
+            </geometry>
+        </collision>
+        <xacro:inertial_cylinder mass="0.6"
+            length="${camera_mast_height}" radius="${camera_mast_radius}">
+            <origin xyz="0 0 ${camera_mast_height / 2.0}" rpy="0 0 0"/>
+        </xacro:inertial_cylinder>
+    </link>
+
+    <gazebo reference="camera_mast_link">
+        <material>Gazebo/DarkGrey</material>
+    </gazebo>
+
+    <!-- Short GPS/comms mast on the rear-right chassis corner. -->
+    <joint name="gps_mast_joint" type="fixed">
+        <parent link="chassis"/>
+        <child link="gps_mast_link"/>
+        <origin xyz="${gps_mast_x} ${gps_mast_y}
+                     ${chassis_size_z / 2.0}" rpy="0 0 0"/>
+    </joint>
+
+    <link name="gps_mast_link">
+        <visual>
+            <origin xyz="0 0 0.006" rpy="0 0 0"/>
+            <geometry>
+                <box size="${gps_mast_base_size}
+                           ${gps_mast_base_size} 0.012"/>
+            </geometry>
+            <material name="black"/>
+        </visual>
+        <visual>
+            <origin xyz="0 0 ${gps_mast_height / 2.0}" rpy="0 0 0"/>
+            <geometry>
+                <cylinder radius="${gps_mast_radius}"
+                          length="${gps_mast_height}"/>
+            </geometry>
+            <material name="chassis_gray"/>
+        </visual>
+        <collision>
+            <origin xyz="0 0 ${gps_mast_height / 2.0}" rpy="0 0 0"/>
+            <geometry>
+                <cylinder radius="${gps_mast_radius}"
+                          length="${gps_mast_height}"/>
+            </geometry>
+        </collision>
+        <xacro:inertial_cylinder mass="0.15"
+            length="${gps_mast_height}" radius="${gps_mast_radius}">
+            <origin xyz="0 0 ${gps_mast_height / 2.0}" rpy="0 0 0"/>
+        </xacro:inertial_cylinder>
+    </link>
+
+    <gazebo reference="gps_mast_link">
+        <material>Gazebo/DarkGrey</material>
+    </gazebo>
+
+    <joint name="camera_joint" type="fixed">
+        <parent link="camera_mast_link"/>
+        <child link="camera_link"/>
+        <origin xyz="0 0 ${camera_mast_height}" rpy="0 0 0"/>
+    </joint>
+
+    <link name="camera_link">
+        <visual>
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+            <geometry>
+                <box size="0.0889 0.1016 0.0762"/>
+            </geometry>
+            <material name="black"/>
+        </visual>
+        <collision>
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+            <geometry>
+                <box size="0.0889 0.1016 0.0762"/>
+            </geometry>
+        </collision>
+        <xacro:inertial_box mass="0.3" x="0.0889" y="0.1016" z="0.0762">
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </xacro:inertial_box>
+    </link>
+
+    <joint name="camera_optical_joint" type="fixed">
+        <parent link="camera_link"/>
+        <child link="camera_link_optical"/>
+        <origin xyz="0 0 0" rpy="${-pi/2} 0 ${-pi/2}"/>
+    </joint>
+
+    <link name="camera_link_optical"></link>
+
+
+    <gazebo reference="camera_link">
+        <material>Gazebo/Black</material>
+        <sensor name="camera" type="camera">
+            <pose> 0 0 0 0 0 0 </pose>
+            <visualize>false</visualize>
+            <update_rate>10</update_rate>
+            <camera>
+                <horizontal_fov>1.089</horizontal_fov>
+                <image>
+                    <format>R8G8B8</format>
+                    <width>640</width>
+                    <height>480</height>
+                </image>
+                <clip>
+                    <near>0.055</near>
+                    <far>8.0</far>
+                </clip>
+            </camera>
+            <plugin name="camera_controller" filename="libgazebo_ros_camera.so">
+                <frame_name>camera_link_optical</frame_name>
+            </plugin>
+        </sensor>
+    </gazebo>
+
+</robot>
