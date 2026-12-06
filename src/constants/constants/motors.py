@@ -1,4 +1,4 @@
-"""Drive motor constants for the SPEX rover.
+"""Motor constants for the SPEX rover.
 
 Each wheel is driven by a REV NEO brushless motor through a 48:1 gearbox,
 run by a SPARK MAX-style velocity controller.  The simulation models the
@@ -8,9 +8,11 @@ drive as a torque-limited velocity source:
   curve, :func:`drive_torque`, saturating at stall);
 - speed ceiling = the geared free speed.
 
-The Gazebo wheel PID gains and wheel joint limits are sized from these
-values (see rover_simulation/description/ros2_control.xacro and
-test_geometry_sync.py), so keep the numbers and their consumers in sync.
+The arm uses Tinsmith M4230E17B80 harmonic servos on the base, shoulder,
+and elbow, and Robotis Dynamixel 218XL037G servos on the wrist and gripper.
+The Gazebo wheel and arm joint limits are sized from these values (see
+rover_simulation/description/ros2_control.xacro and test_geometry_sync.py),
+so keep the numbers and their consumers in sync.
 """
 
 import math
@@ -47,3 +49,28 @@ def drive_torque(omega_rad_s: float) -> float:
     torque = DRIVE_STALL_TORQUE_NM * (
         1.0 - magnitude / DRIVE_FREE_SPEED_RAD_S)
     return math.copysign(torque, omega_rad_s)
+
+
+# ---------------------------------------------------------------------------
+# Arm joint motors
+# ---------------------------------------------------------------------------
+# Base, shoulder, and elbow use the same harmonic servo.
+ARM_TINSMITH_PART_NUMBER = "M4230E17B80"
+ARM_TINSMITH_TORQUE_NM = 51.0
+
+# The two wrist axes and the gripper use Robotis Dynamixel servos.
+ARM_DYNAMIXEL_PART_NUMBER = "218XL037G"
+ARM_DYNAMIXEL_TORQUE_NM = 1.7
+ARM_DYNAMIXEL_AXIAL_LOAD_N = 100.0
+ARM_DYNAMIXEL_RADIAL_LOAD_N = 280.0
+
+# Joint-space effort ceilings used by the URDF and Gazebo.
+ARM_BASE_EFFORT_NM = ARM_TINSMITH_TORQUE_NM
+ARM_SHOULDER_EFFORT_NM = ARM_TINSMITH_TORQUE_NM
+ARM_ELBOW_EFFORT_NM = ARM_TINSMITH_TORQUE_NM
+ARM_WRIST_EFFORT_NM = ARM_DYNAMIXEL_TORQUE_NM
+ARM_GRIPPER_EFFORT_NM = ARM_DYNAMIXEL_TORQUE_NM
+
+# Project-level limits.
+ARM_MASS_BUDGET_KG = 17.0
+ARM_POWER_BUDGET_WH = 200.0

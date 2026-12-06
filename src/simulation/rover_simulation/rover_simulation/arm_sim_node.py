@@ -18,8 +18,10 @@ teleop, and typing nodes are identical between simulation and the rover.
 """
 
 import math
+import os
 import random
 
+from ament_index_python.packages import get_package_share_directory
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.signals import SignalHandlerOptions
@@ -38,10 +40,13 @@ from helpers.arm_constants import (
     CURRENT_VELOCITY_TOPICS,
     ESTOP_TOPIC,
     HOMING_TARGET,
+    PRIMARY_JOINT_NAMES,
     TARGET_ANGLE_TOPICS,
+    JOINT_TORQUE_TOPICS,
     TORQUE_STATE_REFRESH_SEC,
     hardware_angle_limits,
 )
+from helpers.gravity import GravityModel
 
 # The simulated arm is kinematic.  Commands are forwarded directly and the
 # published current angle is the commanded target; there is no arm PID.
@@ -162,6 +167,16 @@ class ArmSimNode(Node):
         self.declare_parameter(
             "arm_joint_state_topic", "/GAZEBO/ARM/JOINT/CURRENT")
         self.declare_parameter("randomize_start", False)
+        self.declare_parameter("publish_torque", True)
+        self.declare_parameter("torque_noise_nm", 0.0)
+        self.declare_parameter(
+            "model_path",
+            os.path.join(
+                get_package_share_directory("arm"),
+                "config/gravity_model.yaml"))
+        self.declare_parameter(
+            "external_torque_topic",
+            "/GAZEBO/ARM/EXTERNAL_TORQUE_NM")
 
         command_topic = self.get_parameter(
             "command_topic").get_parameter_value().string_value
@@ -171,6 +186,15 @@ class ArmSimNode(Node):
             "arm_joint_state_topic").get_parameter_value().string_value
         self.__randomize_start = self.get_parameter(
             "randomize_start").get_parameter_value().bool_value
+        self.__sim_torque_enabled = self.get_parameter(
+            "publish_torque").get_parameter_value().bool_value
+        self.__torque_noise_nm = max(
+            0.0, float(self.get_parameter("torque_noise_nm").value))
+        model_path = self.get_parameter(
+            "model_path").get_parameter_value().string_value
+        self.__model = GravityModel.load(model_path)
+        external_topic = self.get_parameter(
+            "external_torque_topic").get_parameter_value().string_value
 
         self.__arm_enabled = False
         self.__estop = False
@@ -178,6 +202,7 @@ class ArmSimNode(Node):
         self.__started = False
         self.__torque_enabled = True
         self.__velocities = [float("nan")] * len(GAZEBO_JOINTS)
+        self.__external_torque = [0.0] * len(PRIMARY_JOINT_NAMES)
 
         # The xacro sets each arm joint's Gazebo initial_value to
         # HOMING_TARGET, so the feedback stream can be published from the
@@ -207,6 +232,17 @@ class ArmSimNode(Node):
         # arm plant state without filtering the shared bus itself.
         self.__arm_joint_state_publisher = self.create_publisher(
             JointState, arm_joint_state_topic, 10)
+        self.__torque_publishers = {
+            name: self.create_publisher(
+                Float32, JOINT_TORQUE_TOPICS[name], 10)
+            for name in PRIMARY_JOINT_NAMES
+        }
+        self.create_subscription(
+            Float64MultiArray,
+            external_topic,
+            self.__on_external_torque,
+            10,
+        )
 
         self.create_subscription(
             JointState, joint_state_topic, self.__on_joint_state, 10)
@@ -352,6 +388,35 @@ class ArmSimNode(Node):
         self.__torque_state_publisher.publish(
             Bool(data=self.__torque_enabled))
 
+    def __on_external_torque(self, msg: Float64MultiArray):
+        """Latch a synthetic external joint torque for co-bot tests."""
+        if len(msg.data) != len(PRIMARY_JOINT_NAMES):
+            self.get_logger().warning(
+                "External torque needs "
+                f"{len(PRIMARY_JOINT_NAMES)} values")
+            return
+        self.__external_torque = [float(value) for value in msg.data]
+
+    def __publish_torque(self):
+        """Publish synthetic gravity plus external torque in raw units."""
+        if not self.__sim_torque_enabled:
+            return
+        if any(not math.isfinite(ticks) for ticks in self.__current_ticks[:5]):
+            return
+        angles = [
+            ticks_to_angle(index, self.__current_ticks[index])
+            for index in range(5)
+        ]
+        expected = self.__model.raw_torque(angles)
+        for index, name in enumerate(PRIMARY_JOINT_NAMES):
+            value = expected[index] + (
+                self.__external_torque[index] * self.__model.raw_per_nm)
+            if self.__torque_noise_nm > 0.0:
+                value += random.uniform(
+                    -self.__torque_noise_nm, self.__torque_noise_nm
+                ) * self.__model.raw_per_nm
+            self.__torque_publishers[name].publish(Float32(data=value))
+
     def __on_joint_state(self, msg: JointState):
         """Publish the arm-only view of the current simulated angles.
 
@@ -416,6 +481,7 @@ class ArmSimNode(Node):
                 for index, ticks in enumerate(commands)
             ]))
         self.__publish_current()
+        self.__publish_torque()
 
     def __publish_current(self):
         """Publish the Gazebo joint positions and velocities as feedback."""

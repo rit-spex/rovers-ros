@@ -48,6 +48,7 @@ from helpers.arm_constants import (
     ARM_ACTION_CANCEL_TOPIC,
     ARM_ACTION_TORQUE_REQUEST_TOPIC,
     ARM_COMMAND_TOPIC,
+    ARM_CONTROL_SOURCE_TOPIC,
     ARM_ENABLED_TOPIC,
     ARM_ERROR_REASON_TOPIC,
     ARM_ERROR_REJECTED,
@@ -66,6 +67,7 @@ from helpers.arm_constants import (
     ESTOP_TOPIC,
     FEEDBACK_TIMEOUT_SEC,
     JOINT_CURRENT_TOPICS,
+    ArmControlSource,
     ArmLimitMode,
     is_action_command,
 )
@@ -86,6 +88,9 @@ MANUAL_MOTION_TIMEOUT_SEC = 0.5
 # close to measured.  A larger gap means another owner moved the arm while
 # the driver was idle; starting from that old pose would command a jump.
 HOLD_REFERENCE_MAX_DIVERGENCE_DEG = 10.0
+# A brief readiness gap should pause the action, not discard its goal.  The
+# feedback timeout still catches a real loss before the grace window expires.
+READY_LOSS_GRACE_SEC = 0.5
 
 
 class ArmActionDriverNode(Node):
@@ -103,6 +108,8 @@ class ArmActionDriverNode(Node):
         self.estop = False
         self.enabled = False
         self.ready = False
+        self.control_source = None
+        self._not_ready_since = None
         self.planar = False
         self.flipped = False
         self.limit_mode = None
@@ -195,6 +202,9 @@ class ArmActionDriverNode(Node):
         self.create_subscription(
             String, ARM_COMMAND_TOPIC, self._on_command, 10)
         self.create_subscription(
+            UInt8, ARM_CONTROL_SOURCE_TOPIC,
+            self._on_control_source, 10)
+        self.create_subscription(
             String, ARM_ACTION_CANCEL_TOPIC, self._on_cancel, 10)
         self.create_subscription(Bool, ESTOP_TOPIC, self._on_estop, 10)
         self.create_subscription(
@@ -267,6 +277,15 @@ class ArmActionDriverNode(Node):
     def _on_ready(self, msg: Bool):
         """Track the master's arm-wide motion gate."""
         self.ready = bool(msg.data)
+        if self.ready:
+            self._not_ready_since = None
+
+    def _on_control_source(self, msg: UInt8):
+        """Track who owns arm motion so actions cannot steal co-bot."""
+        try:
+            self.control_source = ArmControlSource(int(msg.data))
+        except ValueError:
+            self.control_source = None
 
     def _on_planar(self, msg: Bool):
         """Track the master's planar-mode flag."""
@@ -329,6 +348,13 @@ class ArmActionDriverNode(Node):
         if self.estop:
             self.reject(
                 f"Action command '{command}' ignored: e-stop active")
+            return
+        source = getattr(self, "control_source", None)
+        if source in (
+                ArmControlSource.COBOT, ArmControlSource.CALIBRATION):
+            self.reject(
+                f"Action command '{command}' ignored: "
+                f"{source.name.lower()} owns the arm")
             return
         if command in ("hold", "stop"):
             self._abort_action("Action held by command")
@@ -410,6 +436,7 @@ class ArmActionDriverNode(Node):
     def begin_action(self, config, command=None, adopted=False):
         """Start an action through the engine its configuration selects."""
         self._motion_started = False
+        self._not_ready_since = None
         self.engine_for(config).begin(
             config, command=command, adopted=adopted)
 
@@ -480,8 +507,13 @@ class ArmActionDriverNode(Node):
                         # a legitimate collapsed state or a feedback abort.
                         self.engine_for(config).step(config)
                     elif self._motion_started:
-                        self._force_stop_active_action(
-                            "Arm not ready; action stopped")
+                        not_ready_since = getattr(
+                            self, "_not_ready_since", None)
+                        if not_ready_since is None:
+                            self._not_ready_since = now
+                        elif now - not_ready_since > READY_LOSS_GRACE_SEC:
+                            self._force_stop_active_action(
+                                "Arm not ready; action stopped")
                     # An unadmitted action simply waits without publishing.
                 elif self.limits_ready(config):
                     self._motion_started = True
@@ -617,6 +649,7 @@ class ArmActionDriverNode(Node):
         if config is not None:
             self.engine_for(config).stop(config)
         self._motion_started = False
+        self._not_ready_since = None
         if self.active != ACTION_ACTIVE_IDLE:
             self.active = ACTION_ACTIVE_IDLE
             self.publish_active()

@@ -24,6 +24,14 @@
     <xacro:arg name="arm_a1" default="0.463550000"/>
     <xacro:arg name="arm_a2" default="0.495300000"/>
     <xacro:arg name="arm_a3" default="0.304800000"/>
+    <!-- Arm joint torque ceilings from constants/motors.py. Base, shoulder,
+         and elbow use Tinsmith M4230E17B80 servos; the wrist and gripper
+         use Robotis Dynamixel 218XL037G servos. -->
+    <xacro:arg name="arm_base_effort" default="51.000000000"/>
+    <xacro:arg name="arm_shoulder_effort" default="51.000000000"/>
+    <xacro:arg name="arm_elbow_effort" default="51.000000000"/>
+    <xacro:arg name="arm_wrist_effort" default="1.700000000"/>
+    <xacro:arg name="arm_gripper_effort" default="1.700000000"/>
 
     <xacro:include filename="robot_core.xacro" />
 

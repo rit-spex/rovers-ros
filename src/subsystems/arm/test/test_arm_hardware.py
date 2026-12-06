@@ -6,7 +6,7 @@ from std_msgs.msg import Bool
 from arm_hardware.arm_hardware_node import ArmHardwareNode
 from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
 from constants.can_frames import build_can_frame
-from helpers.arm_constants import ArmJoint
+from helpers.arm_constants import ArmJoint, PRIMARY_ARM_JOINTS
 
 
 class _Logger:
@@ -264,6 +264,18 @@ def _dummy(angles):
     dummy._ArmHardwareNode__motors_actual_angles = angles
     dummy._ArmHardwareNode__angle_publishers = {
         motor_idx: _Publisher() for motor_idx in ArmJoint
+    }
+    dummy._ArmHardwareNode__motors_torque = {
+        motor_idx: float("nan") for motor_idx in PRIMARY_ARM_JOINTS
+    }
+    dummy._ArmHardwareNode__motors_current = {
+        motor_idx: float("nan") for motor_idx in PRIMARY_ARM_JOINTS
+    }
+    dummy._ArmHardwareNode__torque_publishers = {
+        motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS
+    }
+    dummy._ArmHardwareNode__current_publishers = {
+        motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS
     }
     return dummy
 

@@ -23,7 +23,10 @@ from helpers.arm_constants import (
     ARM_ERROR_UNKNOWN_COMMAND,
     ARM_JOINT_NAMES,
     ARM_POSE_SOURCE_ACTION_DRIVER,
+    ARM_POSE_SOURCE_CALIBRATION,
+    ARM_POSE_SOURCE_COBOT,
     ARM_POSE_SOURCE_ROUTE_PLANNER,
+    COBOT_TOGGLE_COMMAND,
     ArmControlSource,
     ArmJoint,
     ArmLimitMode,
@@ -86,6 +89,10 @@ def _make_node(ready=True):
     node._ArmMasterNode__planner_at = 0.0
     node._ArmMasterNode__action_pose = None
     node._ArmMasterNode__action_at = 0.0
+    node._ArmMasterNode__cobot_pose = None
+    node._ArmMasterNode__cobot_at = 0.0
+    node._ArmMasterNode__calibration_pose = None
+    node._ArmMasterNode__calibration_at = 0.0
     node._ArmMasterNode__measured = list(HOMING_TARGET)
     node._ArmMasterNode__policy = ArmPolicy()
     node._ArmMasterNode__fk_model = build_arm_fk_model()
@@ -138,6 +145,8 @@ def test_control_source_parsing():
     assert parse_control_source("2") is ArmControlSource.AUTO
     assert parse_control_source("3") is ArmControlSource.TYPING
     assert parse_control_source("4") is ArmControlSource.ACTION_DRIVER
+    assert parse_control_source("5") is ArmControlSource.COBOT
+    assert parse_control_source("6") is ArmControlSource.CALIBRATION
     assert parse_control_source(99) is None
     assert parse_control_source("nope") is None
 
@@ -157,7 +166,9 @@ def test_every_requested_source_needs_a_ready_arm_and_no_estop():
     for request in (
             ArmControlSource.TELEOP,
             ArmControlSource.AUTO,
-            ArmControlSource.TYPING):
+            ArmControlSource.TYPING,
+            ArmControlSource.COBOT,
+            ArmControlSource.CALIBRATION):
         node = _make_node(ready=True)
         source, accepted, _ = node._ArmMasterNode__select_control_source(
             request)
@@ -181,6 +192,70 @@ def test_action_driver_cannot_request_control():
 
     assert not accepted
     assert source is ArmControlSource.TELEOP
+
+
+def test_cobot_toggle_switches_between_teleop_and_cobot():
+    node = _make_node(ready=True)
+
+    node._ArmMasterNode__toggle_cobot()
+    assert node._ArmMasterNode__control_source is ArmControlSource.COBOT
+
+    node._ArmMasterNode__toggle_cobot()
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
+
+
+def test_cobot_toggle_is_rejected_when_not_ready():
+    node = _make_node(ready=False)
+
+    node._ArmMasterNode__toggle_cobot()
+
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
+
+
+def test_cobot_pose_is_accepted_only_while_cobot_owns():
+    node = _make_node(ready=True)
+    pose = _pose(HOMING_TARGET, ARM_POSE_SOURCE_COBOT, speed=0.1)
+
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__cobot_pose is None
+
+    node._ArmMasterNode__control_source = ArmControlSource.COBOT
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__cobot_pose is not None
+
+    angles, speed, source = node._ArmMasterNode__authorized_pose(
+        time.monotonic())
+    assert angles == pytest.approx(HOMING_TARGET)
+    assert speed == pytest.approx(0.1)
+    assert source == ARM_POSE_SOURCE_COBOT
+
+
+def test_planner_pose_is_rejected_while_cobot_owns():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__control_source = ArmControlSource.COBOT
+    pose = _pose(HOMING_TARGET, ARM_POSE_SOURCE_ROUTE_PLANNER)
+
+    node._ArmMasterNode__on_producer_pose_received(pose)
+
+    assert node._ArmMasterNode__planner_pose is None
+
+
+def test_calibration_pose_is_accepted_only_for_calibration():
+    node = _make_node(ready=True)
+    pose = _pose(HOMING_TARGET, ARM_POSE_SOURCE_CALIBRATION)
+
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__calibration_pose is None
+
+    node._ArmMasterNode__control_source = ArmControlSource.CALIBRATION
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__calibration_pose is not None
+
+
+def test_cobot_command_routes_to_the_toggle():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__on_command_received(String(data=COBOT_TOGGLE_COMMAND))
+    assert node._ArmMasterNode__control_source is ArmControlSource.COBOT
 
 
 def test_joint_readiness_expires():

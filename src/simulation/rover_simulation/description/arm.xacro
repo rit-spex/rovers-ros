@@ -2,496 +2,601 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
 
     <!--
-      5-DOF rover arm for Gazebo testing.
+      New 5-DOF rover arm for Gazebo testing.
 
-      Joint chain (matches kinematics/simulated_arm.py)
-        base(z) -> A0(z) -> shoulder(x) -> A1(y) -> elbow(x)
-        -> A2(y) -> wrist bend(x) -> wrist twist(y) -> tool shaft -> A3
+      This is the new_arm CAD model, mounted on the chassis top centreline
+      and wired to the existing ROS arm joint names. The kinematic chain is
 
-      Link lengths come from constants/geometry.py (passed in as xacro args
-      by the launch file), converted from inches to metres.  The gripper is a
-      simple revolute joint so the existing /ARM/GRIPPER/TARGET_ANGLE topic
-      can drive it.
+        chassis -> base yaw -> shoulder pitch -> elbow pitch
+                -> wrist bend -> wrist roll -> gripper
 
-      Arm links intentionally have no <collision> geometry. This is a
-      kinematic/visual simulation, and contact impulses from the arm hitting
-      the chassis or ground cause severe jitter at low poses.
+      Link lengths and estimated masses come from the new_arm model. Joint
+      effort ceilings follow the project motor requirements. The base,
+      shoulder, and elbow use Tinsmith M4230E17B80 servos at 51 N m each.
+      The wrist and gripper use Robotis Dynamixel 218XL037G servos at
+      1.7 N m each. The arm links intentionally have no collision geometry.
+      This is a kinematic/visual simulation, and contact impulses from the
+      arm hitting the chassis or ground cause severe jitter at low poses.
 
-      Keep this file free of "colon-space" and "hash-space" sequences,
+      Keep this file free of colon-space and hash-space sequences,
       including inside comments. gazebo_ros2_control 0.4.x passes the
       expanded URDF through a YAML parameter override, so those sequences
-      make the plugin abort before it creates the controller manager. With
-      no controller manager the arm is just a passive body under gravity.
+      make the plugin abort before it creates the controller manager.
     -->
 
-    <!-- Hardware mass budget for Gazebo physics: the arm is 17 kg total,
-         split into 4 kg base, 4 kg shoulder, 4 kg elbow, and 5 kg
-         wrist/end-effector.  Each group is distributed across the links
-         that make it up; the sums below are what matter physically. -->
-    <xacro:property name="arm_base_link_mass" value="1.5"/>
-    <xacro:property name="arm_yaw_link_mass" value="2.5"/>
-    <xacro:property name="arm_shoulder_link_mass" value="1.5"/>
-    <xacro:property name="arm_upper_link_mass" value="2.5"/>
-    <xacro:property name="arm_forearm_link_mass" value="4.0"/>
-    <xacro:property name="arm_wrist_bend_link_mass" value="1.2"/>
-    <xacro:property name="arm_wrist_twist_link_mass" value="0.8"/>
-    <xacro:property name="arm_tool_shaft_link_mass" value="1.0"/>
-    <xacro:property name="arm_tool_link_mass" value="0.5"/>
-    <xacro:property name="arm_gripper_link_mass" value="1.0"/>
-    <xacro:property name="arm_gripper_crank_mass" value="0.1"/>
-    <xacro:property name="arm_gripper_finger_mass" value="${0.4 / 3.0}"/>
+    <!-- ================================================================= -->
+    <!-- CONSTANTS AND UNIT CONVERSIONS                                    -->
+    <!-- ================================================================= -->
+    <xacro:property name="PI" value="3.1415926535897931"/>
+    <xacro:property name="in_to_m" value="0.0254"/>
+    <xacro:property name="lb_to_kg" value="0.45359237"/>
+
+    <!-- ================================================================= -->
+    <!-- SEGMENTED DIMENSIONS AND ESTIMATED MASSES                         -->
+    <!-- ================================================================= -->
+
+    <!-- 1. Base plate, 11.5 in x 3.5 in x 0.25 in aluminium -->
+    <xacro:property name="base_plate_x" value="${3.5 * in_to_m}"/>
+    <xacro:property name="base_plate_y" value="${11.5 * in_to_m}"/>
+    <xacro:property name="base_plate_z" value="${0.25 * in_to_m}"/>
+    <xacro:property name="base_plate_mass" value="0.45"/>
+
+    <!-- 2. Base motor, lower turret motor plus slew ring -->
+    <xacro:property name="base_motor_radius" value="0.048"/>
+    <xacro:property name="base_motor_height" value="0.090"/>
+    <xacro:property name="base_motor_mass" value="1.40"/>
+
+    <!-- 3. Base to shoulder, rotating turret U-clevis bracket -->
+    <xacro:property name="clevis_height" value="0.120"/>
+    <xacro:property name="clevis_width" value="0.115"/>
+    <xacro:property name="base_to_shoulder_mass" value="0.45"/>
+
+    <!-- 4. Shoulder motor, transverse drum actuator plus green endcap -->
+    <xacro:property name="shoulder_motor_radius" value="0.058"/>
+    <xacro:property name="shoulder_motor_width" value="0.145"/>
+    <xacro:property name="shoulder_motor_mass" value="2.40"/>
+
+    <!-- 5. Shoulder to elbow, dual 22 in x 0.5 in carbon-fibre hex shafts.
+         These are the new_arm CAD dimensions. They stay local to the
+         simulation until the shared arm linkage constants are updated. -->
+    <xacro:property name="upper_arm_length" value="${22.0 * in_to_m}"/>
+    <xacro:property name="hex_flat" value="${0.5 * in_to_m}"/>
+    <xacro:property name="upper_arm_spacing" value="0.105"/>
+    <xacro:property name="shoulder_to_elbow_mass" value="0.65"/>
+
+    <!-- 6. Elbow motor, distal upper-arm pitch gearbox drum -->
+    <xacro:property name="elbow_motor_radius" value="0.048"/>
+    <xacro:property name="elbow_motor_width" value="0.115"/>
+    <xacro:property name="elbow_motor_mass" value="1.65"/>
+
+    <!-- 7. Elbow to wrist, dual 20.5 in carbon-fibre hex shafts -->
+    <xacro:property name="forearm_length" value="${20.5 * in_to_m}"/>
+    <xacro:property name="forearm_spacing" value="0.095"/>
+    <xacro:property name="elbow_to_wrist_mass" value="1.45"/>
+
+    <!-- 8. Wrist differential hub -->
+    <xacro:property name="wrist_radius" value="0.036"/>
+    <xacro:property name="wrist_width" value="0.052"/>
+    <xacro:property name="wrist_mass" value="0.55"/>
+
+    <!-- 9. Gripper, 3.0 lb total -->
+    <xacro:property name="gripper_length" value="0.165"/>
+    <xacro:property name="gripper_radius" value="0.045"/>
+    <xacro:property name="gripper_mass" value="${3.0 * lb_to_kg}"/>
+    <xacro:property name="gripper_body_mass" value="1.00"/>
+    <xacro:property name="gripper_crank_mass" value="0.06"/>
+    <xacro:property name="gripper_finger_mass" value="0.10"/>
+
+    <!-- The servo turns 0 to 90 degrees. The three fingers follow through a
+         linkage that closes them by 30 percent of that travel. -->
+    <xacro:property name="gripper_finger_closing_ratio" value="0.30"/>
+    <xacro:property name="gripper_finger_length" value="0.075"/>
+    <xacro:property name="gripper_finger_thickness" value="0.014"/>
+    <xacro:property name="gripper_finger_depth" value="0.012"/>
+    <xacro:property name="gripper_finger_radius" value="0.032"/>
+    <xacro:property name="gripper_finger_base_x" value="0.0875"/>
+    <xacro:property name="gripper_crank_radius" value="0.025"/>
+    <xacro:property name="gripper_crank_length" value="0.020"/>
 
     <!-- The arm mounts on the centreline of the chassis top. -->
     <xacro:property name="arm_mount_z" value="${chassis_size_z / 2.0}"/>
 
-    <!-- Link chain lengths from constants/geometry.py (xacro args). -->
-    <xacro:property name="arm_a0" value="${float($(arg arm_a0))}"/>
-    <xacro:property name="arm_a1" value="${float($(arg arm_a1))}"/>
-    <xacro:property name="arm_a2" value="${float($(arg arm_a2))}"/>
-    <xacro:property name="arm_a3" value="${float($(arg arm_a3))}"/>
-
-    <!-- Joint hubs are 8 inch diameter and 6 inch deep. The shoulder and
-         elbow hubs both sit on the +X side of the arm. -->
-    <xacro:property name="arm_hub_radius" value="0.1016"/>
-    <xacro:property name="arm_hub_length" value="0.1524"/>
-    <xacro:property name="arm_hub_offset" value="${arm_hub_length / 2}"/>
-
-    <!-- Gripper has a cylindrical body with three prongs spaced 120 degrees. -->
-    <xacro:property name="gripper_body_radius" value="0.06"/>
-    <xacro:property name="gripper_body_length" value="0.16"/>
-    <xacro:property name="gripper_prong_length" value="0.12"/>
-    <xacro:property name="gripper_prong_thickness" value="0.024"/>
-    <xacro:property name="gripper_prong_radius" value="0.064"/>
-    <!-- The servo turns 0..90 deg; the three fingers follow through a
-         linkage that closes them by 30% of that travel. -->
-    <xacro:property name="gripper_finger_closing_ratio" value="0.30"/>
-    <xacro:property name="gripper_crank_radius" value="0.025"/>
-    <xacro:property name="gripper_crank_length" value="0.020"/>
-
-    <!-- Clear gap between the two parallel links in each arm segment. -->
-    <xacro:property name="arm_link_gap" value="0.1016"/>
-    <xacro:property name="arm_upper_link_thickness" value="0.05"/>
-    <xacro:property name="arm_forearm_link_thickness" value="0.045"/>
-
-    <!-- Straddle the joint-axis line so both parallel links are equidistant
-         from the line between the rotation points. -->
-    <xacro:property name="arm_upper_link_offset"
-                    value="${(arm_upper_link_thickness + arm_link_gap) / 2}"/>
-    <xacro:property name="arm_forearm_link_offset"
-                    value="${(arm_forearm_link_thickness + arm_link_gap) / 2}"/>
-
-    <!-- Arm is red in Gazebo; the URDF materials match so RViz agrees. -->
-    <material name="arm_upper_color">
-        <color rgba="0.8 0.05 0.05 1"/>
+    <!-- ================================================================= -->
+    <!-- MATERIALS                                                         -->
+    <!-- ================================================================= -->
+    <material name="anodized_silver">
+        <color rgba="0.76 0.77 0.75 1.0"/>
     </material>
-    <material name="arm_forearm_color">
-        <color rgba="0.8 0.05 0.05 1"/>
+    <material name="dark_steel">
+        <color rgba="0.32 0.33 0.31 1.0"/>
     </material>
-    <material name="arm_tool_color">
-        <color rgba="0.8 0.05 0.05 1"/>
+    <material name="carbon_fiber">
+        <color rgba="0.08 0.08 0.09 1.0"/>
+    </material>
+    <material name="spex_green">
+        <color rgba="0.22 0.38 0.21 1.0"/>
     </material>
 
-    <xacro:macro name="arm_box_inertial" params="mass x y z">
+    <!-- ================================================================= -->
+    <!-- INERTIA MACROS                                                    -->
+    <!-- ================================================================= -->
+    <xacro:macro name="box_inertia" params="m x y z *origin">
         <inertial>
-            <origin xyz="0 0 0" rpy="0 0 0"/>
-            <mass value="${mass}"/>
-            <inertia ixx="${mass * (y*y + z*z) / 12.0}"
-                     ixy="0" ixz="0"
-                     iyy="${mass * (x*x + z*z) / 12.0}"
-                     iyz="0"
-                     izz="${mass * (x*x + y*y) / 12.0}"/>
+            <xacro:insert_block name="origin"/>
+            <mass value="${m}"/>
+            <inertia ixx="${(1.0/12.0) * m * (y*y + z*z)}" ixy="0.0" ixz="0.0"
+                     iyy="${(1.0/12.0) * m * (x*x + z*z)}" iyz="0.0"
+                     izz="${(1.0/12.0) * m * (x*x + y*y)}"/>
         </inertial>
     </xacro:macro>
 
-    <!-- The arm is position-controlled and held by drive torque.  Grazing
+    <xacro:macro name="cylinder_inertia_z" params="m r h *origin">
+        <inertial>
+            <xacro:insert_block name="origin"/>
+            <mass value="${m}"/>
+            <inertia ixx="${(1.0/12.0) * m * (3*r*r + h*h)}" ixy="0.0" ixz="0.0"
+                     iyy="${(1.0/12.0) * m * (3*r*r + h*h)}" iyz="0.0"
+                     izz="${0.5 * m * r * r}"/>
+        </inertial>
+    </xacro:macro>
+
+    <xacro:macro name="cylinder_inertia_y" params="m r h *origin">
+        <inertial>
+            <xacro:insert_block name="origin"/>
+            <mass value="${m}"/>
+            <inertia ixx="${(1.0/12.0) * m * (3*r*r + h*h)}" ixy="0.0" ixz="0.0"
+                     iyy="${0.5 * m * r * r}" iyz="0.0"
+                     izz="${(1.0/12.0) * m * (3*r*r + h*h)}"/>
+        </inertial>
+    </xacro:macro>
+
+    <xacro:macro name="cylinder_inertia_x" params="m r h *origin">
+        <inertial>
+            <xacro:insert_block name="origin"/>
+            <mass value="${m}"/>
+            <inertia ixx="${0.5 * m * r * r}" ixy="0.0" ixz="0.0"
+                     iyy="${(1.0/12.0) * m * (3*r*r + h*h)}" iyz="0.0"
+                     izz="${(1.0/12.0) * m * (3*r*r + h*h)}"/>
+        </inertial>
+    </xacro:macro>
+
+    <!-- The arm is position-controlled and held by drive torque. Grazing
          gravity in the simulator only matters while the controller manager
-         is still coming up; then the free arm sags before any command can
-         reach it.  The real arm does not do that with torque on, so the
-         simulated arm is weightless.  The chassis still has gravity. -->
+         is still coming up, then the free arm sags before any command can
+         reach it. The real arm does not do that with torque on, so the
+         simulated arm is weightless. The chassis still has gravity. -->
     <xacro:macro name="arm_no_gravity" params="link">
         <gazebo reference="${link}">
             <gravity>false</gravity>
         </gazebo>
     </xacro:macro>
 
-    <!-- One gripper finger.  The joint pivot sits at the palm face on a
-         radius around the Y (gripper) axis; local +Y is the finger length.
-         Rotating about local +Z swings the tip inward toward the axis. -->
-    <xacro:macro name="arm_gripper_finger" params="name angle">
-        <link name="${name}_link">
-            <visual>
-                <origin xyz="0 ${gripper_prong_length / 2} 0"/>
-                <geometry>
-                    <box size="${gripper_prong_thickness} ${gripper_prong_length} ${gripper_prong_thickness}"/>
-                </geometry>
-                <material name="black"/>
-            </visual>
-            <xacro:arm_box_inertial mass="${arm_gripper_finger_mass}"
-                x="${gripper_prong_thickness}"
-                y="${gripper_prong_length}"
-                z="${gripper_prong_thickness}"/>
-        </link>
-        <joint name="${name}_joint" type="revolute">
-            <parent link="arm_gripper_link"/>
-            <child link="${name}_link"/>
-            <origin xyz="${gripper_prong_radius * cos(angle)}
-                         ${gripper_body_length}
-                         ${gripper_prong_radius * sin(angle)}"
-                    rpy="0 ${-angle} 0"/>
-            <axis xyz="0 0 1"/>
-            <limit lower="0.0"
-                   upper="${gripper_finger_closing_ratio * pi / 2}"
-                   effort="20" velocity="2.0"/>
-            <mimic joint="arm_gripper_joint"
-                   multiplier="${gripper_finger_closing_ratio}"/>
-        </joint>
-    </xacro:macro>
+    <!-- ================================================================= -->
+    <!-- SEGMENTED LINKS AND JOINTS                                        -->
+    <!-- Coordinate convention, plus X forward, plus Y left, plus Z up    -->
+    <!-- ================================================================= -->
 
     <!-- Mounting plate on top of the chassis. -->
     <link name="arm_base_link">
         <visual>
-            <origin xyz="0 0 0"/>
+            <origin xyz="0 0 0" rpy="0 0 0"/>
             <geometry>
-                <cylinder radius="0.08" length="0.06"/>
+                <box size="${base_plate_x} ${base_plate_y} ${base_plate_z}"/>
             </geometry>
-            <material name="black"/>
+            <material name="anodized_silver"/>
         </visual>
-        <xacro:arm_box_inertial mass="${arm_base_link_mass}"
-            x="0.16" y="0.16" z="0.06"/>
+        <!-- Lower motor housing below the base plate. -->
+        <visual>
+            <origin xyz="0 0 -0.025" rpy="0 0 0"/>
+            <geometry>
+                <cylinder radius="0.035" length="0.050"/>
+            </geometry>
+            <material name="dark_steel"/>
+        </visual>
+        <!-- Slew bearing housing above the base plate. -->
+        <visual>
+            <origin xyz="0 0 0.020" rpy="0 0 0"/>
+            <geometry>
+                <cylinder radius="${base_motor_radius}" length="0.035"/>
+            </geometry>
+            <material name="dark_steel"/>
+        </visual>
+        <xacro:box_inertia m="${base_plate_mass + base_motor_mass}"
+            x="${base_plate_x}" y="${base_plate_y}"
+            z="${base_motor_height}">
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </xacro:box_inertia>
     </link>
 
     <joint name="arm_base_mount_joint" type="fixed">
         <parent link="chassis"/>
         <child link="arm_base_link"/>
-        <origin xyz="0 0 ${arm_mount_z}"
-                rpy="0 0 ${-pi / 2}"/>
+        <origin xyz="0 0 ${arm_mount_z}" rpy="0 0 0"/>
     </joint>
 
-    <!-- Base yaw. -->
-    <link name="arm_yaw_link">
-        <visual>
-            <origin xyz="0 0 ${arm_hub_offset}"/>
-            <geometry>
-                <cylinder radius="${arm_hub_radius}" length="${arm_hub_length}"/>
-            </geometry>
-            <material name="black"/>
-        </visual>
-        <xacro:arm_box_inertial mass="${arm_yaw_link_mass}"
-            x="${arm_hub_radius * 2}" y="${arm_hub_radius * 2}" z="${arm_hub_length}"/>
-    </link>
-
-    <joint name="arm_base_joint" type="continuous">
+    <!-- Joint 1, base yaw. -->
+    <joint name="arm_base_joint" type="revolute">
         <parent link="arm_base_link"/>
         <child link="arm_yaw_link"/>
-        <origin xyz="0 0 0.03" rpy="0 0 0"/>
+        <origin xyz="0 0 0.038" rpy="0 0 0"/>
         <axis xyz="0 0 1"/>
-        <limit effort="100" velocity="5.0"/>
+        <limit lower="${-PI}" upper="${PI}"
+               effort="${float($(arg arm_base_effort))}" velocity="1.5"/>
+        <dynamics damping="1.5" friction="0.5"/>
     </joint>
 
-    <!-- Shoulder elevation (A0). -->
-    <link name="arm_shoulder_link">
+    <!-- Rotating turret U-clevis bracket. -->
+    <link name="arm_yaw_link">
         <visual>
-            <origin xyz="0 0 0"/>
+            <origin xyz="0 0 0.007" rpy="0 0 0"/>
             <geometry>
-                <cylinder radius="0.06" length="0.10"/>
+                <box size="0.105 ${clevis_width} 0.014"/>
             </geometry>
-            <material name="black"/>
+            <material name="anodized_silver"/>
         </visual>
-        <!-- 8 inch x 6 inch shoulder hub on the +X side. -->
         <visual>
-            <origin xyz="${arm_hub_offset} 0 0" rpy="0 ${pi / 2} 0"/>
+            <origin xyz="0 0.048 ${clevis_height/2 + 0.012}" rpy="0 0 0"/>
             <geometry>
-                <cylinder radius="${arm_hub_radius}" length="${arm_hub_length}"/>
+                <box size="0.100 0.012 ${clevis_height}"/>
             </geometry>
-            <material name="black"/>
+            <material name="anodized_silver"/>
         </visual>
-        <xacro:arm_box_inertial mass="${arm_shoulder_link_mass}"
-            x="0.12" y="0.12" z="0.10"/>
+        <visual>
+            <origin xyz="0 -0.048 ${clevis_height/2 + 0.012}" rpy="0 0 0"/>
+            <geometry>
+                <box size="0.100 0.012 ${clevis_height}"/>
+            </geometry>
+            <material name="anodized_silver"/>
+        </visual>
+        <xacro:box_inertia m="${base_to_shoulder_mass}"
+            x="0.105" y="${clevis_width}" z="${clevis_height}">
+            <origin xyz="0 0 ${clevis_height/2}" rpy="0 0 0"/>
+        </xacro:box_inertia>
     </link>
 
     <joint name="arm_shoulder_offset_joint" type="fixed">
         <parent link="arm_yaw_link"/>
         <child link="arm_shoulder_link"/>
-        <origin xyz="0 0 ${arm_a0}" rpy="0 0 0"/>
+        <origin xyz="0 0 0.115" rpy="0 0 0"/>
     </joint>
 
-    <!-- Upper arm. -->
-    <link name="arm_upper_link">
+    <!-- Shoulder motor, transverse drum actuator plus green endcap. -->
+    <link name="arm_shoulder_link">
         <visual>
-            <origin xyz="0 ${arm_a1 / 2} ${arm_upper_link_offset}"/>
+            <origin xyz="0 -0.015 0" rpy="${PI/2} 0 0"/>
             <geometry>
-                <box size="${arm_upper_link_thickness} ${arm_a1} ${arm_upper_link_thickness}"/>
+                <cylinder radius="${shoulder_motor_radius}"
+                          length="${shoulder_motor_width}"/>
             </geometry>
-            <material name="arm_upper_color"/>
+            <material name="dark_steel"/>
         </visual>
         <visual>
-            <origin xyz="0 ${arm_a1 / 2} ${-arm_upper_link_offset}"/>
+            <origin xyz="0 0.060 0" rpy="${PI/2} 0 0"/>
             <geometry>
-                <box size="${arm_upper_link_thickness} ${arm_a1} ${arm_upper_link_thickness}"/>
+                <cylinder radius="0.048" length="0.012"/>
             </geometry>
-            <material name="arm_upper_color"/>
+            <material name="spex_green"/>
         </visual>
-        <!-- 8 inch x 6 inch elbow hub on the +X side, same side as the
-             shoulder hub. -->
-        <visual>
-            <origin xyz="${arm_hub_offset} ${arm_a1} 0" rpy="0 ${pi / 2} 0"/>
-            <geometry>
-                <cylinder radius="${arm_hub_radius}" length="${arm_hub_length}"/>
-            </geometry>
-            <material name="black"/>
-        </visual>
-        <xacro:arm_box_inertial mass="${arm_upper_link_mass}"
-            x="0.05" y="${arm_a1}" z="0.05"/>
+        <xacro:cylinder_inertia_y m="${shoulder_motor_mass}"
+            r="${shoulder_motor_radius}" h="${shoulder_motor_width}">
+            <origin xyz="0 -0.015 0" rpy="0 0 0"/>
+        </xacro:cylinder_inertia_y>
     </link>
 
+    <!-- Joint 2, shoulder pitch. Lower and upper stops match the shared
+         hardware envelope so the resting collapse can reach its stalls. -->
     <joint name="arm_shoulder_joint" type="revolute">
         <parent link="arm_shoulder_link"/>
         <child link="arm_upper_link"/>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <axis xyz="1 0 0"/>
-        <!-- Lower stop widened past the normal 2 deg limit so the resting
-             collapse can push the shoulder to its expected -10 deg stall. -->
-        <limit lower="${-10 * pi / 180}" upper="${178 * pi / 180}"
-               effort="100" velocity="5.0"/>
+        <origin xyz="0 0.078 0" rpy="0 0 0"/>
+        <axis xyz="0 1 0"/>
+        <limit lower="${-10 * PI / 180}" upper="${178 * PI / 180}"
+               effort="${float($(arg arm_shoulder_effort))}" velocity="1.2"/>
+        <dynamics damping="2.0" friction="0.8"/>
     </joint>
 
-    <!-- Forearm. -->
+    <!-- Shoulder to elbow, dual carbon-fibre hex shafts and clamps. -->
+    <link name="arm_upper_link">
+        <visual>
+            <origin xyz="${upper_arm_spacing/2} 0 ${upper_arm_length/2}"
+                    rpy="0 0 0"/>
+            <geometry>
+                <box size="${hex_flat} ${hex_flat * 1.15} ${upper_arm_length}"/>
+            </geometry>
+            <material name="carbon_fiber"/>
+        </visual>
+        <visual>
+            <origin xyz="${-upper_arm_spacing/2} 0 ${upper_arm_length/2}"
+                    rpy="0 0 0"/>
+            <geometry>
+                <box size="${hex_flat} ${hex_flat * 1.15} ${upper_arm_length}"/>
+            </geometry>
+            <material name="carbon_fiber"/>
+        </visual>
+        <visual>
+            <origin xyz="0 0 0.015" rpy="0 0 0"/>
+            <geometry>
+                <box size="${upper_arm_spacing + 0.025} 0.028 0.055"/>
+            </geometry>
+            <material name="anodized_silver"/>
+        </visual>
+        <visual>
+            <origin xyz="0 0 ${upper_arm_length - 0.025}" rpy="0 0 0"/>
+            <geometry>
+                <box size="${upper_arm_spacing + 0.025} 0.028 0.095"/>
+            </geometry>
+            <material name="anodized_silver"/>
+        </visual>
+        <xacro:box_inertia m="${shoulder_to_elbow_mass}"
+            x="${upper_arm_spacing + 0.02}" y="0.030"
+            z="${upper_arm_length}">
+            <origin xyz="0 0 ${upper_arm_length/2}" rpy="0 0 0"/>
+        </xacro:box_inertia>
+    </link>
+
+    <joint name="arm_elbow_motor_joint" type="fixed">
+        <parent link="arm_upper_link"/>
+        <child link="arm_elbow_motor_link"/>
+        <origin xyz="0 -0.040 ${upper_arm_length - 0.035}" rpy="0 0 0"/>
+    </joint>
+
+    <!-- Elbow motor, gearbox drum at the distal end of the upper arm. -->
+    <link name="arm_elbow_motor_link">
+        <visual>
+            <origin xyz="0 0 0" rpy="${PI/2} 0 0"/>
+            <geometry>
+                <cylinder radius="${elbow_motor_radius}"
+                          length="${elbow_motor_width}"/>
+            </geometry>
+            <material name="dark_steel"/>
+        </visual>
+        <xacro:cylinder_inertia_y m="${elbow_motor_mass}"
+            r="${elbow_motor_radius}" h="${elbow_motor_width}">
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </xacro:cylinder_inertia_y>
+    </link>
+
+    <!-- Joint 3, elbow pitch. -->
+    <joint name="arm_elbow_joint" type="revolute">
+        <parent link="arm_elbow_motor_link"/>
+        <child link="arm_forearm_link"/>
+        <origin xyz="0 -0.025 0" rpy="0 0 0"/>
+        <axis xyz="0 1 0"/>
+        <limit lower="${-3 * PI / 4}" upper="${160 * PI / 180}"
+               effort="${float($(arg arm_elbow_effort))}" velocity="1.5"/>
+        <dynamics damping="1.2" friction="0.4"/>
+    </joint>
+
+    <!-- Elbow to wrist, dual carbon-fibre hex shafts and wrist clevis. -->
     <link name="arm_forearm_link">
         <visual>
-            <origin xyz="0 ${arm_a2 / 2} ${arm_forearm_link_offset}"/>
+            <origin xyz="${forearm_length/2} 0 ${forearm_spacing/2}"
+                    rpy="0 0 0"/>
             <geometry>
-                <box size="${arm_forearm_link_thickness} ${arm_a2} ${arm_forearm_link_thickness}"/>
+                <box size="${forearm_length} ${hex_flat * 1.15} ${hex_flat}"/>
             </geometry>
-            <material name="arm_forearm_color"/>
+            <material name="carbon_fiber"/>
         </visual>
         <visual>
-            <origin xyz="0 ${arm_a2 / 2} ${-arm_forearm_link_offset}"/>
+            <origin xyz="${forearm_length/2} 0 ${-forearm_spacing/2}"
+                    rpy="0 0 0"/>
             <geometry>
-                <box size="${arm_forearm_link_thickness} ${arm_a2} ${arm_forearm_link_thickness}"/>
+                <box size="${forearm_length} ${hex_flat * 1.15} ${hex_flat}"/>
             </geometry>
-            <material name="arm_forearm_color"/>
+            <material name="carbon_fiber"/>
         </visual>
-        <!-- End cap closing the two parallel bars at the wrist end, so the
-             bars terminate on the wrist bend instead of overhanging it. -->
         <visual>
-            <origin xyz="0 ${arm_a2} 0"/>
+            <origin xyz="${forearm_length * 0.45} 0 0.022" rpy="0 0 0"/>
             <geometry>
-                <box size="${arm_forearm_link_thickness}
-                           ${arm_forearm_link_thickness}
-                           ${arm_forearm_link_offset * 2.0 + arm_forearm_link_thickness}"/>
+                <box size="0.048 0.048 0.042"/>
             </geometry>
-            <material name="arm_forearm_color"/>
+            <material name="dark_steel"/>
         </visual>
-        <xacro:arm_box_inertial mass="${arm_forearm_link_mass}"
-            x="0.045" y="${arm_a2}" z="0.045"/>
+        <visual>
+            <origin xyz="${forearm_length * 0.45} 0 -0.022" rpy="0 0 0"/>
+            <geometry>
+                <box size="0.048 0.048 0.042"/>
+            </geometry>
+            <material name="dark_steel"/>
+        </visual>
+        <visual>
+            <origin xyz="${forearm_length - 0.015} 0 0" rpy="0 0 0"/>
+            <geometry>
+                <box size="0.055 0.045 ${forearm_spacing + 0.02}"/>
+            </geometry>
+            <material name="anodized_silver"/>
+        </visual>
+        <xacro:box_inertia m="${elbow_to_wrist_mass}"
+            x="${forearm_length}" y="0.055" z="${forearm_spacing + 0.02}">
+            <origin xyz="${forearm_length * 0.47} 0 0" rpy="0 0 0"/>
+        </xacro:box_inertia>
     </link>
 
-    <joint name="arm_elbow_joint" type="revolute">
-        <parent link="arm_upper_link"/>
-        <child link="arm_forearm_link"/>
-        <origin xyz="0 ${arm_a1} 0" rpy="0 0 0"/>
-        <axis xyz="1 0 0"/>
-        <!-- Upper stop widened past the normal 135 deg limit so the resting
-             collapse can push the elbow to its expected +160 deg stall. -->
-        <limit lower="${-3 * pi / 4}" upper="${160 * pi / 180}"
-               effort="100" velocity="5.0"/>
-    </joint>
-
-    <!-- Wrist bend. -->
-    <link name="arm_wrist_bend_link">
-        <visual>
-            <origin xyz="0 0 0"/>
-            <geometry>
-                <cylinder radius="0.045" length="0.09"/>
-            </geometry>
-            <material name="arm_tool_color"/>
-        </visual>
-        <xacro:arm_box_inertial mass="${arm_wrist_bend_link_mass}"
-            x="0.09" y="0.09" z="0.09"/>
-    </link>
-
+    <!-- Joint 4, wrist pitch. -->
     <joint name="arm_wrist_bend_joint" type="revolute">
         <parent link="arm_forearm_link"/>
         <child link="arm_wrist_bend_link"/>
-        <origin xyz="0 ${arm_a2} 0" rpy="0 0 0"/>
-        <axis xyz="1 0 0"/>
-        <limit lower="${-pi / 6}" upper="${pi / 6}"
-               effort="50" velocity="5.0"/>
+        <origin xyz="${forearm_length} 0 0" rpy="0 0 0"/>
+        <axis xyz="0 1 0"/>
+        <limit lower="${-PI / 6}" upper="${PI / 6}"
+               effort="${float($(arg arm_wrist_effort))}" velocity="2.5"/>
+        <dynamics damping="0.3" friction="0.1"/>
     </joint>
 
-    <!-- Wrist twist. -->
-    <link name="arm_wrist_twist_link">
+    <!-- Wrist differential hub. -->
+    <link name="arm_wrist_bend_link">
         <visual>
-            <origin xyz="0 0 0"/>
+            <origin xyz="0.015 0 0" rpy="${PI/2} 0 0"/>
             <geometry>
-                <cylinder radius="0.035" length="0.08"/>
+                <cylinder radius="${wrist_radius}" length="${wrist_width}"/>
             </geometry>
-            <material name="black"/>
+            <material name="anodized_silver"/>
         </visual>
-        <xacro:arm_box_inertial mass="${arm_wrist_twist_link_mass}"
-            x="0.07" y="0.07" z="0.08"/>
+        <xacro:cylinder_inertia_y m="${wrist_mass}"
+            r="${wrist_radius}" h="${wrist_width}">
+            <origin xyz="0.015 0 0" rpy="0 0 0"/>
+        </xacro:cylinder_inertia_y>
     </link>
 
+    <!-- Joint 5, wrist roll. The gripper body is the child link. -->
     <joint name="arm_wrist_twist_joint" type="revolute">
         <parent link="arm_wrist_bend_link"/>
-        <child link="arm_wrist_twist_link"/>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <axis xyz="0 1 0"/>
-        <limit lower="${-pi / 4}" upper="${pi / 4}"
-               effort="50" velocity="5.0"/>
+        <child link="arm_gripper_link"/>
+        <origin xyz="0.050 0 0" rpy="0 0 0"/>
+        <axis xyz="1 0 0"/>
+        <limit lower="${-PI / 4}" upper="${PI / 4}"
+               effort="${float($(arg arm_wrist_effort))}" velocity="3.0"/>
+        <dynamics damping="0.2" friction="0.05"/>
     </joint>
 
-    <!-- Rigid shaft between the wrist twist and the end-effector point.
-         Without this body the gripper appears to float one A3 length away
-         from the wrist. -->
-    <link name="arm_tool_shaft_link">
-        <visual>
-            <origin xyz="0 ${arm_a3 / 2} 0"/>
-            <geometry>
-                <box size="0.04 ${arm_a3} 0.04"/>
-            </geometry>
-            <material name="arm_tool_color"/>
-        </visual>
-        <inertial>
-            <origin xyz="0 ${arm_a3 / 2} 0" rpy="0 0 0"/>
-            <mass value="${arm_tool_shaft_link_mass}"/>
-            <inertia ixx="${arm_tool_shaft_link_mass * (0.04 * 0.04 + arm_a3 * arm_a3) / 12.0}"
-                     ixy="0" ixz="0"
-                     iyy="${arm_tool_shaft_link_mass * (0.04 * 0.04 + 0.04 * 0.04) / 12.0}"
-                     iyz="0"
-                     izz="${arm_tool_shaft_link_mass * (0.04 * 0.04 + arm_a3 * arm_a3) / 12.0}"/>
-        </inertial>
-    </link>
-
-    <joint name="arm_tool_shaft_joint" type="fixed">
-        <parent link="arm_wrist_twist_link"/>
-        <child link="arm_tool_shaft_link"/>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-    </joint>
-
-    <!-- Tool point / end-effector frame (A3). -->
-    <link name="arm_tool_link">
-        <visual>
-            <origin xyz="0 0 0"/>
-            <geometry>
-                <box size="0.06 0.04 0.06"/>
-            </geometry>
-            <material name="arm_tool_color"/>
-        </visual>
-        <xacro:arm_box_inertial mass="${arm_tool_link_mass}"
-            x="0.06" y="0.04" z="0.06"/>
-    </link>
-
-    <joint name="arm_tool_joint" type="fixed">
-        <parent link="arm_tool_shaft_link"/>
-        <child link="arm_tool_link"/>
-        <origin xyz="0 ${arm_a3} 0" rpy="0 0 0"/>
-    </joint>
-
-    <!-- Gripper palm/body.  It is fixed to the tool link; only the fingers
-         move, so a gripper command never rotates the whole assembly. -->
+    <!-- Gripper body and palm. Only the fingers move, so a gripper command
+         never rotates the whole assembly. -->
     <link name="arm_gripper_link">
         <visual>
-            <origin xyz="0 ${gripper_body_length / 2} 0" rpy="${-pi / 2} 0 0"/>
+            <origin xyz="0.025 0 0" rpy="0 ${PI/2} 0"/>
             <geometry>
-                <cylinder radius="${gripper_body_radius}" length="${gripper_body_length}"/>
+                <cylinder radius="0.036" length="0.045"/>
             </geometry>
-            <material name="arm_tool_color"/>
+            <material name="anodized_silver"/>
         </visual>
-        <xacro:arm_box_inertial mass="${arm_gripper_link_mass}"
-            x="0.16" y="0.28" z="0.16"/>
+        <visual>
+            <origin xyz="0.072 0 0" rpy="0 ${PI/2} 0"/>
+            <geometry>
+                <cylinder radius="0.042" length="0.050"/>
+            </geometry>
+            <material name="dark_steel"/>
+        </visual>
+        <xacro:cylinder_inertia_x m="${gripper_body_mass}"
+            r="${gripper_radius}" h="${gripper_length}">
+            <origin xyz="0.075 0 0" rpy="0 0 0"/>
+        </xacro:cylinder_inertia_x>
     </link>
 
-    <joint name="arm_gripper_mount_joint" type="fixed">
-        <parent link="arm_tool_link"/>
-        <child link="arm_gripper_link"/>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-    </joint>
-
-    <!-- Servo crank.  0 = open, 90 deg = closed; the fingers mimic this
-         joint through the closing ratio above. -->
+    <!-- Servo crank. The three fingers mimic this joint through the closing
+         ratio above. -->
     <link name="arm_gripper_crank_link">
         <visual>
-            <origin xyz="0 0 0" rpy="${-pi / 2} 0 0"/>
+            <origin xyz="0 0 0" rpy="0 ${PI/2} 0"/>
             <geometry>
                 <cylinder radius="${gripper_crank_radius}"
                           length="${gripper_crank_length}"/>
             </geometry>
-            <material name="black"/>
+            <material name="anodized_silver"/>
         </visual>
-        <xacro:arm_box_inertial mass="${arm_gripper_crank_mass}"
-            x="${2 * gripper_crank_radius}"
-            y="${2 * gripper_crank_radius}"
-            z="${gripper_crank_length}"/>
+        <xacro:cylinder_inertia_x m="${gripper_crank_mass}"
+            r="${gripper_crank_radius}" h="${gripper_crank_length}">
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </xacro:cylinder_inertia_x>
     </link>
 
     <joint name="arm_gripper_joint" type="revolute">
         <parent link="arm_gripper_link"/>
         <child link="arm_gripper_crank_link"/>
-        <origin xyz="0 ${gripper_body_length} 0" rpy="0 0 0"/>
-        <axis xyz="0 1 0"/>
-        <limit lower="0.0" upper="${pi / 2}" effort="20" velocity="2.0"/>
+        <origin xyz="0.072 0 0" rpy="0 0 0"/>
+        <axis xyz="1 0 0"/>
+        <limit lower="0.0" upper="${PI / 2}"
+               effort="${float($(arg arm_gripper_effort))}" velocity="2.0"/>
     </joint>
 
-    <xacro:arm_gripper_finger name="arm_gripper_finger_0" angle="0"/>
-    <xacro:arm_gripper_finger name="arm_gripper_finger_1"
-        angle="${2 * pi / 3}"/>
-    <xacro:arm_gripper_finger name="arm_gripper_finger_2"
-        angle="${4 * pi / 3}"/>
+    <!-- One gripper finger. The pivot sits on a radius around the X
+         (gripper) axis. The local +X direction is the finger length, and
+         rotating about the tangential axis swings the tip inward. -->
+    <xacro:macro name="arm_gripper_finger" params="name angle">
+        <link name="${name}_link">
+            <visual>
+                <origin xyz="${gripper_finger_length / 2} 0 0"/>
+                <geometry>
+                    <box size="${gripper_finger_length}
+                               ${gripper_finger_thickness}
+                               ${gripper_finger_depth}"/>
+                </geometry>
+                <material name="anodized_silver"/>
+            </visual>
+            <xacro:box_inertia m="${gripper_finger_mass}"
+                x="${gripper_finger_length}"
+                y="${gripper_finger_thickness}"
+                z="${gripper_finger_depth}">
+                <origin xyz="${gripper_finger_length / 2} 0 0" rpy="0 0 0"/>
+            </xacro:box_inertia>
+        </link>
+        <joint name="${name}_joint" type="revolute">
+            <parent link="arm_gripper_link"/>
+            <child link="${name}_link"/>
+            <origin xyz="${gripper_finger_base_x}
+                         ${gripper_finger_radius * cos(angle)}
+                         ${gripper_finger_radius * sin(angle)}"
+                    rpy="0 0 0"/>
+            <axis xyz="0 ${sin(angle)} ${-cos(angle)}"/>
+            <limit lower="0.0"
+                   upper="${gripper_finger_closing_ratio * PI / 2}"
+                   effort="${float($(arg arm_gripper_effort))}" velocity="2.0"/>
+            <mimic joint="arm_gripper_joint"
+                   multiplier="${gripper_finger_closing_ratio}"/>
+        </joint>
+    </xacro:macro>
 
-    <!-- Gazebo overrides - the whole arm is red. -->
+    <xacro:arm_gripper_finger name="arm_gripper_finger_0"
+        angle="${PI / 2}"/>
+    <xacro:arm_gripper_finger name="arm_gripper_finger_1"
+        angle="${7 * PI / 6}"/>
+    <xacro:arm_gripper_finger name="arm_gripper_finger_2"
+        angle="${11 * PI / 6}"/>
+
+    <!-- Tool centre point. -->
+    <link name="tool0"/>
+    <joint name="gripper_to_tool0" type="fixed">
+        <parent link="arm_gripper_link"/>
+        <child link="tool0"/>
+        <origin xyz="0.165 0 0" rpy="0 0 0"/>
+    </joint>
+
+    <!-- ================================================================= -->
+    <!-- GAZEBO OVERRIDES                                                  -->
+    <!-- ================================================================= -->
     <gazebo reference="arm_base_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_yaw_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_shoulder_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/DarkGrey</material>
     </gazebo>
     <gazebo reference="arm_upper_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Black</material>
+    </gazebo>
+    <gazebo reference="arm_elbow_motor_link">
+        <material>Gazebo/DarkGrey</material>
     </gazebo>
     <gazebo reference="arm_forearm_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Black</material>
     </gazebo>
     <gazebo reference="arm_wrist_bend_link">
-        <material>Gazebo/Red</material>
-    </gazebo>
-    <gazebo reference="arm_wrist_twist_link">
-        <material>Gazebo/Red</material>
-    </gazebo>
-    <gazebo reference="arm_tool_shaft_link">
-        <material>Gazebo/Red</material>
-    </gazebo>
-    <gazebo reference="arm_tool_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_gripper_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_gripper_crank_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_gripper_finger_0_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_gripper_finger_1_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
     <gazebo reference="arm_gripper_finger_2_link">
-        <material>Gazebo/Red</material>
+        <material>Gazebo/Grey</material>
     </gazebo>
 
     <xacro:arm_no_gravity link="arm_base_link"/>
     <xacro:arm_no_gravity link="arm_yaw_link"/>
     <xacro:arm_no_gravity link="arm_shoulder_link"/>
     <xacro:arm_no_gravity link="arm_upper_link"/>
+    <xacro:arm_no_gravity link="arm_elbow_motor_link"/>
     <xacro:arm_no_gravity link="arm_forearm_link"/>
     <xacro:arm_no_gravity link="arm_wrist_bend_link"/>
-    <xacro:arm_no_gravity link="arm_wrist_twist_link"/>
-    <xacro:arm_no_gravity link="arm_tool_shaft_link"/>
-    <xacro:arm_no_gravity link="arm_tool_link"/>
     <xacro:arm_no_gravity link="arm_gripper_link"/>
     <xacro:arm_no_gravity link="arm_gripper_crank_link"/>
     <xacro:arm_no_gravity link="arm_gripper_finger_0_link"/>

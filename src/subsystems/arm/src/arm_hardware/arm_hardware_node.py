@@ -14,9 +14,10 @@ from helpers.arm_constants import (
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
+    MOTOR_CURRENT_TOPICS, PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC,
-    hardware_angle_limits,
+    TORQUE_TOPICS, hardware_angle_limits,
 )
 from constants.CAN_constants import (
     CAN_MESSAGE_IDS,
@@ -50,6 +51,10 @@ FEEDBACK_REFRESH_CYCLES = 20
 # cannot let the arm sag under gravity.
 HOLD_REFRESH_SEC = 0.2
 
+# Torque is the co-bot control signal, so poll it every control cycle.  Motor
+# current is diagnostic and can run at a much lower rate to save CAN traffic.
+CURRENT_POLL_CYCLES = 10
+
 
 class ArmHardwareNode(Node):
     """Bridge the arm ROS topics to the motor backends over CAN."""
@@ -76,8 +81,13 @@ class ArmHardwareNode(Node):
         self.__torque_enabled = True
         self.__velocity_toggle = False
         self.__feedback_refresh_counter = 0
+        self.__current_poll_counter = 0
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
+        self.__motors_torque = {
+            index: float("nan") for index in PRIMARY_ARM_JOINTS}
+        self.__motors_current = {
+            index: float("nan") for index in PRIMARY_ARM_JOINTS}
 
         self.__can_publishers = {}
 
@@ -156,6 +166,24 @@ class ArmHardwareNode(Node):
                 topic=topic,
                 qos_profile=10,
             )
+
+        # Torque and motor-current feedback for the co-bot/calibration path.
+        self.__torque_publishers = {
+            motor_idx: self.create_publisher(
+                msg_type=Float32,
+                topic=TORQUE_TOPICS[motor_idx],
+                qos_profile=10,
+            )
+            for motor_idx in PRIMARY_ARM_JOINTS
+        }
+        self.__current_publishers = {
+            motor_idx: self.create_publisher(
+                msg_type=Float32,
+                topic=MOTOR_CURRENT_TOPICS[motor_idx],
+                qos_profile=10,
+            )
+            for motor_idx in PRIMARY_ARM_JOINTS
+        }
 
         self.__torque_state_publisher = self.create_publisher(
             msg_type=Bool,
@@ -297,7 +325,8 @@ class ArmHardwareNode(Node):
                     f"of limits [{low:.4f}, {high:.4f}] rad")
                 return False
         if (self.__motors_target_angles[ArmJoint.WRIST_BEND] == bend
-                and self.__motors_target_angles[ArmJoint.WRIST_TWIST] == twist):
+                and self.__motors_target_angles[ArmJoint.WRIST_TWIST]
+                == twist):
             return True
         sent = self.__send_standard_values(
             CAN_MESSAGE_IDS.MOVE_WRIST,
@@ -598,14 +627,27 @@ class ArmHardwareNode(Node):
         if self.__open_can.handles(motor_idx):
             angle = self.__open_can.decode_angle(motor_idx, can_message)
             if angle is None:
-                # Not a position response: try the velocity object (0x606C)
-                # from the diagnostic poll.  decode_velocity rejects frames
+                # Not a position response.  Try the velocity object (0x606C)
+                # from the diagnostic poll, then the co-bot torque/current
+                # objects (0x6077 / 0x6078).  Each decoder rejects frames
                 # whose object index does not match.
                 velocity = self.__open_can.decode_velocity(
                     motor_idx, can_message)
                 if velocity is not None:
                     self.__velocity_publishers[motor_idx].publish(
                         Float32(data=velocity))
+                    return
+                torque = self.__open_can.decode_torque(can_message)
+                if torque is not None:
+                    self.__motors_torque[motor_idx] = float(torque)
+                    self.__torque_publishers[motor_idx].publish(
+                        Float32(data=float(torque)))
+                    return
+                current = self.__open_can.decode_current(can_message)
+                if current is not None:
+                    self.__motors_current[motor_idx] = float(current)
+                    self.__current_publishers[motor_idx].publish(
+                        Float32(data=float(current)))
                 return
         else:
             angle = self.__decode_standard_angle(can_message)
@@ -634,6 +676,13 @@ class ArmHardwareNode(Node):
         cadence as the late-subscriber feedback refresh.
         """
         self.__open_can.request_positions()
+        # Torque is the co-bot control signal, so poll every cycle.
+        self.__open_can.request_torque()
+        self.__current_poll_counter = (
+            (self.__current_poll_counter + 1) % CURRENT_POLL_CYCLES)
+        if self.__current_poll_counter == 0:
+            self.__open_can.request_current()
+
         self.__feedback_refresh_counter = (
             (self.__feedback_refresh_counter + 1) % FEEDBACK_REFRESH_CYCLES)
         if self.__feedback_refresh_counter == 0:
@@ -655,6 +704,15 @@ class ArmHardwareNode(Node):
             if math.isfinite(angle):
                 self.__angle_publishers[motor_idx].publish(
                     Float32(data=angle))
+        for motor_idx in PRIMARY_ARM_JOINTS:
+            torque = self.__motors_torque[motor_idx]
+            if math.isfinite(torque):
+                self.__torque_publishers[motor_idx].publish(
+                    Float32(data=torque))
+            current = self.__motors_current[motor_idx]
+            if math.isfinite(current):
+                self.__current_publishers[motor_idx].publish(
+                    Float32(data=current))
 
     def destroy_node(self):
         """Disable the motors before shutting the node down."""

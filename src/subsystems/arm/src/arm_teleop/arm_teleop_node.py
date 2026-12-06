@@ -3,9 +3,9 @@
 This node owns the SpaceMouse input semantics: deadzone with hysteresis,
 power curve, vector-magnitude limiting, sensitivity, and input staleness.
 The basestation applies the physical device's axis signs before the values
-reach ROS, so the sign table here is identity.  It publishes normalized
-teleop intent so the arm master and route planner never have to know which
-device produced it.
+reach ROS, so this node consumes every axis as-is and must not apply another
+sign change.  It publishes normalized teleop intent so the arm master and
+route planner never have to know which device produced it.
 
 The gripper and solenoid are deliberately not handled here.  They belong to
 ``arm_end_effector_node`` and are driven by the basestation's up/down arrow
@@ -50,7 +50,6 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from custom_interfaces.msg import SpaceMouseAxes, Velocity
 from helpers.arm_constants import (
-    AXIS_SIGNS,
     DEADZONE,
     DT,
     INPUT_EXPONENT,
@@ -305,6 +304,11 @@ class ArmTeleopNode(Node):
                 if (received_at is not None
                         and axis not in self.__stale_axes):
                     self.__stale_axes.add(axis)
+                    # Do not replay the pre-dropout value when the link
+                    # returns: the first sample after an outage is a fresh
+                    # operator input, not a dropout to bridge.
+                    self.__axis_holds[axis].reset()
+                    self.__shapers[axis].reset()
                     self.get_logger().warning(
                         f"Teleop axis '{axis}' is stale; commanding zero")
             else:
@@ -316,7 +320,7 @@ class ArmTeleopNode(Node):
         raw = self.__fresh_axes()
         return {
             axis: self.__shapers[axis].process(
-                normalize(raw[axis] * AXIS_SIGNS[axis], RAW_MAX))
+                normalize(raw[axis], RAW_MAX))
             for axis in SPACEMOUSE_AXIS_NAMES
         }
 

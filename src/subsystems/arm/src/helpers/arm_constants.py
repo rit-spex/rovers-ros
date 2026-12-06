@@ -75,6 +75,22 @@ JOINT_CURRENT_TOPICS = {
     name: f"/ARM/JOINT/CURRENT_{name.upper()}" for name in ARM_JOINTS
 }
 
+# Live telemetry is only available for the three OpenCAN joints.  The units
+# are raw CiA 402 per-mille values; the gravity model converts them with the
+# calibrated raw-per-N m scale.  ``CURRENT_*`` above is the measured joint
+# angle, so the motor-current topics use a distinct MOTOR_CURRENT name.
+PRIMARY_ARM_JOINTS = (ArmJoint.BASE, ArmJoint.SHOULDER, ArmJoint.ELBOW)
+PRIMARY_JOINT_NAMES = tuple(
+    ARM_JOINTS[int(joint)] for joint in PRIMARY_ARM_JOINTS)
+JOINT_TORQUE_TOPICS = {
+    name: f"/ARM/JOINT/TORQUE_{name.upper()}"
+    for name in PRIMARY_JOINT_NAMES
+}
+JOINT_MOTOR_CURRENT_TOPICS = {
+    name: f"/ARM/JOINT/MOTOR_CURRENT_{name.upper()}"
+    for name in PRIMARY_JOINT_NAMES
+}
+
 ESTOP_TOPIC = "/ESTOP"
 # The global rover master (main/master_node.py) owns the arm enable level.
 # arm_master_node consumes it for readiness but never publishes it.
@@ -97,6 +113,8 @@ ARM_JOINTS_POSE_TOPIC = "/ARM/JOINTS/POSE"
 ARM_JOINTS_BOUNDED_POSE_TOPIC = "/ARM/JOINTS/BOUNDED_POSE"
 ARM_POSE_SOURCE_ROUTE_PLANNER = "route_planner"
 ARM_POSE_SOURCE_ACTION_DRIVER = "action_driver"
+ARM_POSE_SOURCE_COBOT = "cobot"
+ARM_POSE_SOURCE_CALIBRATION = "calibration"
 
 
 # Producer pose input to arm_master_node.  Every producer publishes an
@@ -108,6 +126,9 @@ ARM_JOINTS_REQUEST_TOPIC = "/ARM/JOINTS/REQUEST"
 # Basestation/operator commands.  The master routes each semantic command to
 # the node that owns it.
 ARM_COMMAND_TOPIC = "/ARM/COMMAND"
+# Basestation toggle for compliant manual guidance.  The master owns the
+# TELEOP <-> COBOT transition.
+COBOT_TOGGLE_COMMAND = "cobot"
 END_EFFECTOR_COMMANDS = {
     "gripper_up",
     "gripper_down",
@@ -127,7 +148,8 @@ class ArmControlSource(IntEnum):
     value 1 and ``AUTO`` keeps wire value 2.  ``ACTION_DRIVER`` is reported
     while an action owns the arm; it cannot be requested through
     ``/ARM/CONTROL/REQUEST`` because actions claim motion on
-    ``/ARM/ACTION/ACTIVE``.
+    ``/ARM/ACTION/ACTIVE``.  ``COBOT`` is the compliant-guidance owner and
+    ``CALIBRATION`` is the offline gravity-model pose sequencer.
     """
 
     NONE = 0
@@ -135,6 +157,8 @@ class ArmControlSource(IntEnum):
     AUTO = 2
     TYPING = 3
     ACTION_DRIVER = 4
+    COBOT = 5
+    CALIBRATION = 6
 
 
 # The master owns the limit mode and joint locks.  It handles these commands
@@ -338,6 +362,31 @@ FEEDBACK_TIMEOUT_SEC = 0.25
 # Republish the hardware torque level so a late-starting master still sees it.
 TORQUE_STATE_REFRESH_SEC = 1.0
 
+# ---------------------------------------------------------------------------
+# Co-bot compliant guidance
+# ---------------------------------------------------------------------------
+# The co-bot is an admittance layer over the existing position interface.  It
+# watches the measured torque, subtracts the calibrated gravity model, and
+# moves the commanded joint reference in the direction of the external torque.
+COBOT_MAX_JOINT_SPEED_RAD_S = math.radians(10.0)
+# Each compliant joint may move this far either side of the pose where the
+# mode was entered.  Toggling co-bot off and on re-centres the window on the
+# new measured pose.
+COBOT_DEFLECTION_LIMIT_RAD = math.radians(30.0)
+COBOT_TORQUE_DEADBAND_NM = 1.5
+COBOT_TORQUE_FILTER_HZ = 5.0
+COBOT_ADMITTANCE_GAIN_RAD_S_PER_NM = math.radians(2.0)
+COBOT_TORQUE_TIMEOUT_SEC = 0.5
+# A brief readiness/feedback gap should hold the pose, not latch co-bot off.
+COBOT_READY_GRACE_SEC = 0.5
+COBOT_MAX_EXTERNAL_TORQUE_NM = 20.0
+COBOT_MODEL_FILE = "config/gravity_model.yaml"
+
+# Scripted calibration poses run through the normal master/safety path too.
+CALIBRATION_MAX_JOINT_SPEED_RAD_S = math.radians(10.0)
+CALIBRATION_DWELL_SEC = 2.0
+CALIBRATION_ANGLE_TOL_RAD = math.radians(0.5)
+
 # Print period for the read-only debug sniffer.
 SNIFFER_PERIOD_SEC = 1.0
 
@@ -433,8 +482,10 @@ RESTING_INFERENCE_TOL = math.radians(1.0)
 GRIPPER_MIN_ANGLE = 0.0
 GRIPPER_MAX_ANGLE = math.pi / 2
 
-# A held arrow extends the jog deadline by this much each cycle.
-GRIPPER_JOG_RATE = math.radians(30)  # [rad/s]
+# A held arrow extends the jog deadline by this much each cycle.  Keep the
+# gripper deliberately slow: the leadscrew has no fine position feedback and
+# the simulated fingers animate directly from this target.
+GRIPPER_JOG_RATE = math.radians(10)  # [rad/s]
 GRIPPER_JOG_TIMEOUT_SEC = 0.25
 
 # The SpaceMouse sensitivity is expressed in inches per control cycle, but a
@@ -453,17 +504,8 @@ METERS_PER_INCH = geometry.METERS_PER_INCH
 SPACEMOUSE_AXIS_NAMES = ("x", "y", "z", "rx", "ry", "rz")
 SPACEMOUSE_AXES_TOPIC = "/BASESTATION/spacemouse/axes"
 
-# Per-axis sign conventions.  The basestation already applies the physical
-# device orientation, so the rover consumes logical axes and the table is
-# intentionally identity.  Adjust only if a new input source is raw.
-AXIS_SIGNS = {
-    "x": 1,
-    "y": 1,
-    "z": 1,
-    "rx": 1,
-    "ry": 1,
-    "rz": 1,
-}
+# The basestation owns the physical device orientation and applies the axis
+# signs before publishing, so the rover consumes every axis as-is.
 
 TRANSLATION_SENS = 0.24       # SpaceMouse translation scale [in/unit]
 ROTATION_SENS = 0.016         # SpaceMouse rotation scale [rad/unit]
@@ -817,4 +859,14 @@ TARGET_ANGLE_TOPICS = {
 CURRENT_VELOCITY_TOPICS = {
     idx: f"/ARM/JOINT/CURRENT_VELOCITY_{MOTOR_JOINT_NAMES[idx].upper()}"
     for idx in JOINT_MESSAGE_IDS
+}
+
+# Torque and motor-current feedback for the three OpenCAN joints.
+TORQUE_TOPICS = {
+    idx: JOINT_TORQUE_TOPICS[MOTOR_JOINT_NAMES[idx]]
+    for idx in PRIMARY_ARM_JOINTS
+}
+MOTOR_CURRENT_TOPICS = {
+    idx: JOINT_MOTOR_CURRENT_TOPICS[MOTOR_JOINT_NAMES[idx]]
+    for idx in PRIMARY_ARM_JOINTS
 }

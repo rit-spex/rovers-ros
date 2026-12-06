@@ -31,5 +31,8 @@
 	<node pkg="arm" exec="arm_safety_limits_node" name="arm_safety_limits" if="$(eval &quot;'$(var robot_config)'=='arm_drivebase'&quot;)"></node>
 	<node pkg="arm" exec="arm_action_driver_node" name="arm_action_driver" if="$(eval &quot;'$(var robot_config)'=='arm_drivebase'&quot;)"></node>
 	<node pkg="arm" exec="arm_master_node" name="arm_master" if="$(eval &quot;'$(var robot_config)'=='arm_drivebase'&quot;)"></node>
+	<node pkg="arm" exec="arm_cobot_node" name="arm_cobot" if="$(eval &quot;'$(var robot_config)'=='arm_drivebase'&quot;)">
+		<param name="allow_seed_model" value="true"></param>
+	</node>
 	<node pkg="arm" exec="arm_end_effector_node" name="arm_end_effector" if="$(eval &quot;'$(var robot_config)'=='arm_drivebase'&quot;)"></node>
 </launch>

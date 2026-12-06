@@ -38,7 +38,10 @@ from helpers.arm_constants import (
     DT,
     ESTOP_TOPIC,
     JOINT_CURRENT_TOPICS,
+    JOINT_MOTOR_CURRENT_TOPICS,
     JOINT_TARGET_TOPICS,
+    JOINT_TORQUE_TOPICS,
+    PRIMARY_JOINT_NAMES,
     SNIFFER_PERIOD_SEC,
     ArmControlSource,
     ArmLimitMode,
@@ -48,6 +51,8 @@ JOINT_LOG_FIELDS = (
     "elapsed_s", "wall_time", "ready", "limit_mode", "locked", "active",
     *(f"cur_{name}" for name in ARM_JOINTS),
     *(f"tgt_{name}" for name in ARM_JOINTS),
+    *(f"tau_{name}" for name in PRIMARY_JOINT_NAMES),
+    *(f"motor_i_{name}" for name in PRIMARY_JOINT_NAMES),
 )
 
 
@@ -78,6 +83,8 @@ class ArmSnifferNode(Node):
 
         self.__current = [None] * len(ARM_JOINTS)
         self.__target = [None] * len(ARM_JOINTS)
+        self.__torque = dict.fromkeys(PRIMARY_JOINT_NAMES)
+        self.__motor_current = dict.fromkeys(PRIMARY_JOINT_NAMES)
         self.__arm_enabled = None
         self.__estop = None
         self.__ready = None
@@ -110,6 +117,20 @@ class ArmSnifferNode(Node):
                 Float32,
                 JOINT_TARGET_TOPICS[joint],
                 self.__make_angle_callback(self.__target, index),
+                10,
+            )
+
+        for joint in PRIMARY_JOINT_NAMES:
+            self.create_subscription(
+                Float32,
+                JOINT_TORQUE_TOPICS[joint],
+                self.__make_value_callback(self.__torque, joint),
+                10,
+            )
+            self.create_subscription(
+                Float32,
+                JOINT_MOTOR_CURRENT_TOPICS[joint],
+                self.__make_value_callback(self.__motor_current, joint),
                 10,
             )
 
@@ -151,6 +172,13 @@ class ArmSnifferNode(Node):
         def callback(msg: Float32):
             """Store one measured or commanded joint angle."""
             store[index] = float(msg.data)
+        return callback
+
+    def __make_value_callback(self, store, key):
+        """Build a callback that stores one named scalar value."""
+        def callback(msg: Float32):
+            """Store one torque or motor-current sample."""
+            store[key] = float(msg.data)
         return callback
 
     def __on_enabled_received(self, msg: Bool):
@@ -205,6 +233,11 @@ class ArmSnifferNode(Node):
                 return ""
             return f"{math.degrees(value):.4f}"
 
+        def number(value):
+            if value is None or math.isnan(value):
+                return ""
+            return f"{value:.4f}"
+
         locked = "|".join(
             str(index) for index in (self.__locked_joints or []))
         fields = [
@@ -217,6 +250,10 @@ class ArmSnifferNode(Node):
         ]
         fields += [angle(value) for value in self.__current]
         fields += [angle(value) for value in self.__target]
+        fields += [number(self.__torque[name])
+                   for name in PRIMARY_JOINT_NAMES]
+        fields += [number(self.__motor_current[name])
+                   for name in PRIMARY_JOINT_NAMES]
         self.__log.write(",".join(fields) + "\n")
 
     # ------------------------------------------------------------------

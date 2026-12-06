@@ -27,6 +27,7 @@ from helpers.arm_constants import (
     ARM_POSE_SOURCE_ACTION_DRIVER,
     HOMING_TARGET,
     RESTING_CROUCH_TARGET,
+    ArmControlSource,
     ArmJoint,
     ArmLimitMode,
 )
@@ -67,6 +68,8 @@ def _make_node(measured=None, planar=False):
     node.estop = False
     node.enabled = True
     node.ready = True
+    node.control_source = ArmControlSource.TELEOP
+    node._not_ready_since = None
     node.planar = planar
     node.flipped = False
     node.limit_mode = ArmLimitMode.FULL_RANGE
@@ -488,6 +491,26 @@ def test_non_action_commands_are_ignored():
     assert node.active == ACTION_ACTIVE_IDLE
 
 
+def test_action_commands_are_blocked_while_cobot_owns():
+    """Co-bot ownership must not be preempted by an action key."""
+    node = _make_node()
+    node.control_source = ArmControlSource.COBOT
+
+    _send(node, "home")
+
+    assert node.active == ACTION_ACTIVE_IDLE
+
+
+def test_action_commands_are_blocked_while_calibration_owns():
+    """Calibration ownership must not be preempted by an action key."""
+    node = _make_node()
+    node.control_source = ArmControlSource.CALIBRATION
+
+    _send(node, "home")
+
+    assert node.active == ACTION_ACTIVE_IDLE
+
+
 def test_resting_restore_stops_at_the_crouch_pose():
     controller = RestingController()
     controller.begin_collapse()
@@ -722,6 +745,24 @@ def test_estop_aborts_without_auto_resuming():
     node._on_estop(Bool(data=False))
     _run_cycles(node, count=4)
 
+    assert node.active == ACTION_ACTIVE_IDLE
+
+
+def test_brief_ready_loss_does_not_abort_the_action():
+    """A short readiness gap pauses the action instead of discarding it."""
+    node = _make_node()
+    _send(node, "homing")
+    node.admitted = ACTION_ACTIVE_HOMING
+    node._update()
+    assert node._motion_started
+
+    node.ready = False
+    node._not_ready_since = time.monotonic()
+    node._update()
+    assert node.active == ACTION_ACTIVE_HOMING
+
+    node._not_ready_since = time.monotonic() - 10.0
+    node._update()
     assert node.active == ACTION_ACTIVE_IDLE
 
 

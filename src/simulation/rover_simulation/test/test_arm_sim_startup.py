@@ -67,6 +67,7 @@ def _make_node(current_angles):
     node._ArmSimNode__settle_ticks = 0
     node._ArmSimNode__torque_enabled = True
     node._ArmSimNode__randomize_start = False
+    node._ArmSimNode__sim_torque_enabled = False
     node._ArmSimNode__velocities = [0.0] * len(current_angles)
     node._ArmSimNode__current_ticks = [
         angle_to_ticks(index, angle)

@@ -144,7 +144,8 @@ counter, so a repeated stall is still a visible new event.
 
 `arm_master` is the sole owner of:
 
-- arm control source (`NONE`, `TELEOP`, `AUTO`, `TYPING`, `ACTION_DRIVER`),
+- arm control source (`NONE`, `TELEOP`, `AUTO`, `TYPING`, `ACTION_DRIVER`,
+  `COBOT`, `CALIBRATION`),
 - active `ArmLimitMode`,
 - operator joint locks and effective lock set,
 - planar, flipped, and observed zenith-region flags,
@@ -557,10 +558,12 @@ updated together.
 | `/ARM/CONTROL/REQUEST` | operator | arm master | Control ownership request |
 | `/ARM/TELEOP/CMD_VELOCITY` | teleop | arm master | Normalized Cartesian intent |
 | `/ARM/CMD_VELOCITY` | arm master | planner | Arbitrated teleop velocity |
-| `/ARM/JOINTS/REQUEST` | planner, action driver | arm master | Producer pose plus source |
+| `/ARM/JOINTS/REQUEST` | planner, action driver, co-bot, calibration | arm master | Producer pose plus source |
 | `/ARM/JOINTS/POSE` | arm master | safety | Authorized pose plus authoritative state |
 | `/ARM/JOINTS/BOUNDED_POSE` | safety | diagnostics | Post-limit/lock/slew pose |
 | `/ARM/JOINT/CURRENT_*` | hardware | master, action driver, safety | Measured joint angles |
+| `/ARM/JOINT/TORQUE_*` | hardware, sim | co-bot, sniffer | Raw CiA 402 torque for base/shoulder/elbow |
+| `/ARM/JOINT/MOTOR_CURRENT_*` | hardware, sim | sniffer | Raw CiA 402 motor current for base/shoulder/elbow |
 | `/ARM/READY` | arm master | safety, action driver, end effector | Motion gate |
 | `/ARM/STATE/LIMIT_MODE` | arm master | action driver, planner | Active limit mode |
 | `/ARM/STATE/LOCKED_JOINTS` | arm master | action driver, planner | Effective lock indices |
