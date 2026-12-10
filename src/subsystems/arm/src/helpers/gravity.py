@@ -34,6 +34,10 @@ FOREARM_LENGTH_M = 0.5207
 WRIST_ROLL_OFFSET_M = 0.050
 WRIST_BEND_COM_M = 0.015
 GRIPPER_COM_M = 0.1359
+# Component masses behind the combined tool group.  The wrist remains when
+# the gripper is removed, so the tool COM moves back to the wrist bend.
+WRIST_MASS_KG = 0.55
+GRIPPER_MASS_KG = 1.36
 
 # Default raw CiA 402 scale if 0x6077 is 1000 per rated output torque.
 DEFAULT_RAW_PER_NM = 1000.0 / motors.ARM_TINSMITH_TORQUE_NM
@@ -72,10 +76,28 @@ _UPPER_MASS_KG = 0.65 + 1.65
 _UPPER_COM_M = (
     0.65 * 0.2794 + 1.65 * UPPER_LENGTH_M
 ) / _UPPER_MASS_KG
-_TOOL_MASS_KG = 0.55 + 1.36
+_TOOL_MASS_KG = WRIST_MASS_KG + GRIPPER_MASS_KG
 _TOOL_COM_M = (
-    0.55 * WRIST_BEND_COM_M + 1.36 * GRIPPER_COM_M
+    WRIST_MASS_KG * WRIST_BEND_COM_M
+    + GRIPPER_MASS_KG * GRIPPER_COM_M
 ) / _TOOL_MASS_KG
+
+
+def tool_group(end_effector_installed=True):
+    """Return the tool mass group for one end-effector configuration."""
+    if end_effector_installed:
+        return MassGroup(
+            name="tool",
+            mass_kg=_TOOL_MASS_KG,
+            tool_distance_m=_TOOL_COM_M,
+        )
+    # The wrist stays on the arm when the gripper is removed.
+    return MassGroup(
+        name="tool",
+        mass_kg=WRIST_MASS_KG,
+        tool_distance_m=WRIST_BEND_COM_M,
+    )
+
 
 DEFAULT_GROUPS = {
     "upper": MassGroup(
@@ -88,12 +110,16 @@ DEFAULT_GROUPS = {
         mass_kg=1.45,
         forearm_distance_m=0.2447,
     ),
-    "tool": MassGroup(
-        name="tool",
-        mass_kg=_TOOL_MASS_KG,
-        tool_distance_m=_TOOL_COM_M,
-    ),
+    "tool": tool_group(True),
 }
+
+
+def default_groups(end_effector_installed=True):
+    """Return a fresh default mass-group set for the selected hardware."""
+    groups = dict(DEFAULT_GROUPS)
+    groups["tool"] = tool_group(end_effector_installed)
+    return groups
+
 
 SHOULDER_GROUPS = tuple(DEFAULT_GROUPS)
 ELBOW_GROUPS = tuple(

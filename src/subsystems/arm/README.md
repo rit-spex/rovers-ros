@@ -290,6 +290,13 @@ python3 src/subsystems/arm/tools/tune_gravity.py \
     --output src/subsystems/arm/config/gravity_model.yaml
 ```
 
+At startup `arm_calibration_node` asks whether the end effector gripper is
+installed. Pass `-p end_effector:=on` or `-p end_effector:=off` to skip the
+prompt. The selected mode is written to `/tmp/arm_calibration_mode`, and
+`tune_gravity.py` reads it by default so a wrist-only run fits the wrist mass
+without the gripper. Override it with `--end-effector on|off` when fitting a
+CSV from a different configuration.
+
 The scripted calibration grid covers shoulder 0..90 deg, elbow -60..0 deg,
 and wrist bend -30..30 deg. The wrist variation is required to separate the
 forearm and tool mass groups.

@@ -12,6 +12,12 @@ Run the sniffer with a CSV path at the same time:
 
     ros2 run arm arm_calibration_node
 
+At startup the node asks whether the end effector gripper is installed.
+Pass ``-p end_effector:=on`` or ``-p end_effector:=off`` to skip the prompt,
+or ``-p end_effector:=ask`` to force it.  The choice is written to
+``CALIBRATION_MODE_FILE`` so the offline gravity fit can select the wrist-only
+tool mass group when the gripper is removed.
+
 The default pose grid stays inside the normal pick-and-place envelope:
 base 0, shoulder 0..90 deg, elbow -60..0 deg, wrists fixed.  Wrist bend is
 varied because the gravity fit needs that motion to separate the forearm and
@@ -54,12 +60,14 @@ from helpers.arm_constants import (
     CALIBRATION_ANGLE_TOL_RAD,
     CALIBRATION_DWELL_SEC,
     CALIBRATION_MAX_JOINT_SPEED_RAD_S,
+    CALIBRATION_MODE_FILE,
     CALIBRATION_TOGGLE_COMMAND,
     DT,
     ESTOP_TOPIC,
     JOINT_CURRENT_TOPICS,
     ArmControlSource,
 )
+from helpers.calibration import resolve_end_effector, write_calibration_mode
 
 WAIT_FOR_SOURCE = "wait"
 MOVING = "moving"
@@ -71,8 +79,15 @@ ABORTED = "aborted"
 class ArmCalibrationNode(Node):
     """Drive a fixed pose grid through the master and safety limits."""
 
-    def __init__(self):
-        """Create the calibration interfaces and control timer."""
+    def __init__(self, end_effector=None, mode_file=None):
+        """
+        Create the calibration interfaces and control timer.
+
+        ``end_effector`` is ``True`` for an installed gripper, ``False`` for
+        a wrist-only tool, or ``None`` to resolve the ``end_effector``
+        parameter (prompting when it is ``ask``).  ``mode_file`` overrides
+        the marker path written with the selected hardware mode.
+        """
         super().__init__("arm_calibration")
 
         # The grid is a full Cartesian product of the angle parameters.  The
@@ -89,6 +104,21 @@ class ArmCalibrationNode(Node):
         # mass groups in the gravity fit.
         self.declare_parameter("wrist_bend_deg", [-30.0, 0.0, 30.0])
         self.declare_parameter("wrist_twist_deg", [0.0])
+        # "ask" prompts on the terminal at startup.  Pass "on" or "off" for
+        # non-interactive launch files and scripts.
+        self.declare_parameter("end_effector", "ask")
+        self.declare_parameter("mode_file", CALIBRATION_MODE_FILE)
+
+        configured_mode = self.get_parameter("end_effector").value
+        if end_effector is None:
+            end_effector = resolve_end_effector(configured_mode)
+        self.__end_effector = bool(end_effector)
+        marker = self.get_parameter("mode_file").value
+        self.__mode_file = str(mode_file or marker)
+        write_calibration_mode(self.__mode_file, self.__end_effector)
+        self.get_logger().info(
+            f"Calibration mode: {self.__mode_description()} "
+            f"(recorded in {self.__mode_file})")
 
         self.__dwell = max(
             0.0, float(self.get_parameter("dwell_sec").value))
@@ -152,6 +182,12 @@ class ArmCalibrationNode(Node):
             for wrist_bend in values("wrist_bend_deg")
             for wrist_twist in values("wrist_twist_deg")
         ]
+
+    def __mode_description(self):
+        """Return a human-readable description of the selected hardware."""
+        if self.__end_effector:
+            return "end effector installed (gripper attached)"
+        return "end effector removed (wrist-only tool)"
 
     def __make_angle_callback(self, index):
         """Build a callback that stores one measured joint angle."""

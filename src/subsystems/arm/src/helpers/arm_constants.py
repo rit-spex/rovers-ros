@@ -398,6 +398,9 @@ COBOT_MODEL_FILE = "config/gravity_model.yaml"
 CALIBRATION_MAX_JOINT_SPEED_RAD_S = math.radians(10.0)
 CALIBRATION_DWELL_SEC = 2.0
 CALIBRATION_ANGLE_TOL_RAD = math.radians(0.5)
+# The calibration tool records which end-effector configuration the operator
+# selected so the offline gravity fit can use the matching tool mass group.
+CALIBRATION_MODE_FILE = "/tmp/arm_calibration_mode"
 
 # Print period for the read-only debug sniffer.
 SNIFFER_PERIOD_SEC = 1.0
