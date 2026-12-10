@@ -14,7 +14,7 @@ from helpers.arm_constants import (
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
-    MOTOR_CURRENT_TOPICS, PRIMARY_ARM_JOINTS,
+    MOTOR_CURRENT_TOPICS, MOTOR_PROFILE_MODE, PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC,
     TORQUE_TOPICS, hardware_angle_limits,
@@ -55,6 +55,10 @@ HOLD_REFRESH_SEC = 0.2
 # current is diagnostic and can run at a much lower rate to save CAN traffic.
 CURRENT_POLL_CYCLES = 10
 
+# Give the enable-time configuration writes a few cycles to reach the drive
+# before reading back the mode and interpolation period.
+PROFILE_DIAG_DELAY_CYCLES = 3
+
 
 class ArmHardwareNode(Node):
     """Bridge the arm ROS topics to the motor backends over CAN."""
@@ -82,6 +86,7 @@ class ArmHardwareNode(Node):
         self.__velocity_toggle = False
         self.__feedback_refresh_counter = 0
         self.__current_poll_counter = 0
+        self.__profile_diag_countdown = -1
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
         self.__motors_torque = {
@@ -521,10 +526,11 @@ class ArmHardwareNode(Node):
             # command: while disabled the measured angles can be stale, and
             # the controller must not start from old feedback.
             self.request_position()
-            # Write mode and acceleration limits once per enable edge, before
-            # the controlword goes out.  The drive's internal trajectory
-            # generator then clamps the velocity ramp between target updates.
+            # Write mode, interpolation period, and limits once per enable
+            # edge, before the controlword goes out.  The drive then
+            # interpolates between the streamed target positions.
             self.__open_can.configure_profiles()
+            self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
             self.get_logger().info("Arm enabled")
         self.__open_can.set_enabled(self.__torque_enabled)
 
@@ -625,6 +631,8 @@ class ArmHardwareNode(Node):
 
         # decode with the backend that owns the motor
         if self.__open_can.handles(motor_idx):
+            if self.__handle_profile_diagnostic(motor_idx, can_message):
+                return
             angle = self.__open_can.decode_angle(motor_idx, can_message)
             if angle is None:
                 # Not a position response.  Try the velocity object (0x606C)
@@ -667,6 +675,39 @@ class ArmHardwareNode(Node):
         self.get_logger().debug(
             f"{motor_idx.name} angle {math.degrees(angle):.1f} deg")
 
+    def __handle_profile_diagnostic(self, motor_idx, can_message) -> bool:
+        """Log one enable-time mode/interpolation read-back, if it matches."""
+        mode = self.__open_can.decode_modes(can_message)
+        if mode is not None:
+            if mode == MOTOR_PROFILE_MODE:
+                self.get_logger().info(
+                    f"{motor_idx.name} mode display: {mode} (IP)")
+            else:
+                self.get_logger().warning(
+                    f"{motor_idx.name} mode display {mode}, expected "
+                    f"{MOTOR_PROFILE_MODE} (IP)")
+            return True
+
+        supported = self.__open_can.decode_supported_modes(can_message)
+        if supported is not None:
+            modes = self.__open_can.describe_supported_modes(supported)
+            self.get_logger().info(
+                f"{motor_idx.name} supported drive modes: "
+                f"0x{supported:02X} ({modes})")
+            if not supported & (1 << 6):
+                self.get_logger().warning(
+                    f"{motor_idx.name} does not advertise IP mode")
+            return True
+
+        interpolation = self.__open_can.decode_interpolation_time(
+            can_message)
+        if interpolation is not None:
+            subindex, value = interpolation
+            self.get_logger().info(
+                f"{motor_idx.name} 0x60C2:{subindex:02d} = {value}")
+            return True
+        return False
+
     def request_position(self):
         """Ask the OpenCAN motors for their current positions.
 
@@ -691,6 +732,12 @@ class ArmHardwareNode(Node):
             self.__open_can.request_velocity(
                 ArmJoint.SHOULDER if self.__velocity_toggle
                 else ArmJoint.ELBOW)
+
+        if self.__profile_diag_countdown > 0:
+            self.__profile_diag_countdown -= 1
+        elif self.__profile_diag_countdown == 0:
+            self.__profile_diag_countdown = -1
+            self.__open_can.request_profile_diagnostics()
 
     def __publish_measured_angles(self):
         """Republish the latest measured angles for late subscribers.

@@ -321,7 +321,7 @@ def is_planner_command(command):
 # One control rate for every arm node and the simulation bridge.  Nodes
 # publish and advance their ramps at DT; nothing in the arm stack should
 # hard-code its own period.
-CONTROL_RATE_HZ = 30.0
+CONTROL_RATE_HZ = 25.0
 DT = 1.0 / CONTROL_RATE_HZ  # Arm control period [s], shared by all nodes
 
 # On a cold write path (first pose after construction or reset) a target
@@ -774,12 +774,21 @@ MAX_ANG_VEL = min(ARM_MOTOR_MAX_ANG_VEL)
 ANGULAR_SPEED_RAMP_TIME = 1.0
 
 # CiA 402 drive-profile configuration written to every OpenCAN motor on the
-# enable edge.  Values are joint-space [rad/s^2]; the handler converts them
-# to encoder pulses/s^2 with each motor's ticks_per_rad.
-MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
+# enable edge.  The OpenCAN joints run Interpolated Position (IP) mode: the
+# host streams target positions at the arm control rate and the drive
+# interpolates between them over 0x60C2.  This keeps the motion continuous
+# at 25 Hz without the drive snapping to each individual target step.
+MOTOR_PROFILE_MODE = 7  # 0x6060: 7 = Interpolated Position (IP)
+# 0x60C2 interpolation time period = value * 10**exponent seconds.
+# 4 * 10^-2 = 40 ms, matching the 25 Hz control period.
+MOTOR_INTERPOLATION_TIME_VALUE = 4
+MOTOR_INTERPOLATION_TIME_EXPONENT = -2
+# Profile acceleration/deceleration and the hard ceilings are retained for
+# drives that still apply them, but IP mode's interpolation time owns the
+# trajectory ramp.  Values are joint-space [rad/s^2] and the handler
+# converts them to encoder pulses/s^2 with each motor's ticks_per_rad.
 MOTOR_PROFILE_ACCEL_RAD_S2 = 1.5
 MOTOR_PROFILE_DECEL_RAD_S2 = 2.0
-# CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
 MOTOR_MAX_ACCEL_RAD_S2 = MOTOR_PROFILE_ACCEL_RAD_S2
 MOTOR_MAX_DECEL_RAD_S2 = MOTOR_PROFILE_DECEL_RAD_S2
 

@@ -10,11 +10,17 @@ Teensy CAN templates expose the SDO frame as:
     DATA1..DATA4   little-endian payload
 
 The standard objects used by the arm are the CiA 402 drive-profile entries:
-controlword, modes of operation, target position, target velocity, profile
-velocity, profile acceleration/deceleration, max acceleration/deceleration,
-position, velocity, torque, current, DC-link voltage, status, and error code.
-Vendor specific objects (for example motor temperature) can be read with
+controlword, modes of operation, target position, interpolated data record,
+interpolation time period, target velocity, profile velocity, profile
+acceleration/deceleration, max acceleration/deceleration, position,
+velocity, torque, current, DC-link voltage, status, and error code.  Vendor
+specific objects (for example motor temperature) can be read with
 :meth:`OpenCanHandler.request_object` / :meth:`OpenCanHandler.decode_raw`.
+
+The base, shoulder, and elbow run Interpolated Position (IP) mode.  Target
+positions are streamed through the interpolated data record (0x60C1) and the
+drive interpolates between them over the time configured in 0x60C2, which
+matches the arm control period.
 
 This handler is joint agnostic: every OpenCAN motor is driven through the
 same path, using the calibration entry for that motor.  It knows nothing
@@ -32,6 +38,8 @@ from helpers.arm_constants import (
     ARM_MOTOR_PARAMS,
     JOINT_MESSAGE_IDS,
     MOTOR_FOR_MESSAGE,
+    MOTOR_INTERPOLATION_TIME_EXPONENT,
+    MOTOR_INTERPOLATION_TIME_VALUE,
     MOTOR_MAX_ACCEL_RAD_S2,
     MOTOR_MAX_DECEL_RAD_S2,
     MOTOR_PROFILE_ACCEL_RAD_S2,
@@ -62,11 +70,14 @@ class _ObjectIndex(IntEnum):
     DC_LINK_VOLTAGE = 0x6079
     TARGET_POSITION = 0x607A
     TARGET_VELOCITY = 0x60FF
+    INTERPOLATED_DATA_RECORD = 0x60C1
+    INTERPOLATION_TIME_PERIOD = 0x60C2
     PROFILE_VELOCITY = 0x6081
     PROFILE_ACCELERATION = 0x6083
     PROFILE_DECELERATION = 0x6084
     MAX_ACCELERATION = 0x60C5
     MAX_DECELERATION = 0x60C6
+    SUPPORTED_DRIVE_MODES = 0x6502
 
     @property
     def lsb(self) -> int:
@@ -101,6 +112,8 @@ class OPEN_CAN:
         SET_DECEL = 14         # profile deceleration (0x6084)
         SET_MAX_ACCEL = 15     # max acceleration (0x60C5)
         SET_MAX_DECEL = 16     # max deceleration (0x60C6)
+        SET_INTERPOLATED_POSITION = 17  # interpolated data record (0x60C1)
+        SET_INTERPOLATION_TIME = 18     # interpolation time period (0x60C2)
 
     # CANopen SDO command specifier: byte 0 of the frame.
     #
@@ -175,6 +188,8 @@ class OPEN_CAN:
         ID.SET_DECEL: OBJECT.PROFILE_DECELERATION,
         ID.SET_MAX_ACCEL: OBJECT.MAX_ACCELERATION,
         ID.SET_MAX_DECEL: OBJECT.MAX_DECELERATION,
+        ID.SET_INTERPOLATED_POSITION: OBJECT.INTERPOLATED_DATA_RECORD,
+        ID.SET_INTERPOLATION_TIME: OBJECT.INTERPOLATION_TIME_PERIOD,
     }
 
     # SDO command specifier for each high-level operation.
@@ -196,6 +211,8 @@ class OPEN_CAN:
         ID.SET_DECEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_ACCEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_DECEL: MESSAGE_TYPE.WRITE_4,
+        ID.SET_INTERPOLATED_POSITION: MESSAGE_TYPE.WRITE_4,
+        ID.SET_INTERPOLATION_TIME: MESSAGE_TYPE.WRITE_1,
     }
 
     # Number of payload bytes written for each write operation.
@@ -209,6 +226,8 @@ class OPEN_CAN:
         ID.SET_DECEL: 4,
         ID.SET_MAX_ACCEL: 4,
         ID.SET_MAX_DECEL: 4,
+        ID.SET_INTERPOLATED_POSITION: 4,
+        ID.SET_INTERPOLATION_TIME: 1,
     }
 
     READ_COMMANDS = frozenset({
@@ -328,11 +347,13 @@ class OpenCanHandler:
         return message_id
 
     def send_angle(self, motor_idx: ArmJoint, angle: float) -> None:
-        """Write a target position in ticks to object 0x607A.
+        """Write a target position in ticks to object 0x60C1 subindex 1.
 
-        Rejects non-finite angles and any target at or beyond one full
-        revolution (|angle| >= 360 deg); OpenCAN positions are single-turn
-        values, so a larger command would wrap or overflow unexpectedly.
+        IP mode consumes target positions from the interpolated data record
+        rather than the Profile Position target in 0x607A.  Rejects
+        non-finite angles and any target at or beyond one full revolution
+        (|angle| >= 360 deg); OpenCAN positions are single-turn values, so a
+        larger command would wrap or overflow unexpectedly.
         """
         if not math.isfinite(angle):
             self._node.get_logger().error(
@@ -350,7 +371,8 @@ class OpenCanHandler:
         self._send_command(
             message_id,
             self._radians_to_ticks(motor_idx, angle),
-            OPEN_CAN.ID.SET_POSITION,
+            OPEN_CAN.ID.SET_INTERPOLATED_POSITION,
+            subindex=1,
         )
 
     def hold_position(self, motor_idx: ArmJoint, angle: float) -> None:
@@ -400,14 +422,33 @@ class OpenCanHandler:
     def set_mode(self, motor_idx: ArmJoint, mode: int) -> None:
         """Write the modes-of-operation value in object 0x6060.
 
-        Mode 1 (Profile Position) makes the drive's internal trajectory
-        generator follow each 0x607A target using the profile velocity
-        and acceleration objects configured at enable time.
+        The arm uses mode 7 (Interpolated Position): the host streams
+        targets through the interpolated data record and the drive
+        interpolates between them over the 0x60C2 time period.
         """
         message_id = self._get_message_id(motor_idx)
         if message_id is None:
             return
         self._send_command(message_id, int32(mode), OPEN_CAN.ID.SET_MODE)
+
+    def set_interpolation_time(
+            self, motor_idx: ArmJoint, value: int, exponent: int) -> None:
+        """Write the 0x60C2 interpolation period as value * 10**exponent.
+
+        The period must match the target-stream cadence so the drive has
+        the next setpoint before it finishes the current interpolation.
+        Both subindices are written because the drive only updates the
+        period once the value and exponent agree.
+        """
+        message_id = self._get_message_id(motor_idx)
+        if message_id is None:
+            return
+        self._send_command(
+            message_id, int(value), OPEN_CAN.ID.SET_INTERPOLATION_TIME,
+            subindex=1)
+        self._send_command(
+            message_id, int(exponent), OPEN_CAN.ID.SET_INTERPOLATION_TIME,
+            subindex=2)
 
     def set_profile_acceleration(
             self, motor_idx: ArmJoint, ticks_per_s2: int) -> None:
@@ -464,17 +505,23 @@ class OpenCanHandler:
             message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_MAX_DECEL)
 
     def configure_profiles(self) -> None:
-        """Write mode and acceleration limits to every OpenCAN motor.
+        """Configure IP mode and per-motor limits on every OpenCAN motor.
 
         Sent once per enable edge, before the controlword.  The values live
         in drive RAM and are re-applied on every enable, so no non-volatile
-        save is required.  With these limits in place the drive's trajectory
-        generator clamps the velocity ramp between successive 0x607A target
-        writes, so the host never needs its own acceleration profile.
+        save is required.  0x60C2 is set to the arm control period so the
+        drive interpolates continuously between the target positions
+        streamed through 0x60C1.  Profile and max acceleration objects are
+        still written for drives that apply them as extra ceilings.
         """
         for motor_idx in JOINT_MESSAGE_IDS:
             ticks = abs(ARM_MOTOR_PARAMS[motor_idx].ticks_per_rad)
             self.set_mode(motor_idx, MOTOR_PROFILE_MODE)
+            self.set_interpolation_time(
+                motor_idx,
+                MOTOR_INTERPOLATION_TIME_VALUE,
+                MOTOR_INTERPOLATION_TIME_EXPONENT,
+            )
             self.set_profile_acceleration(
                 motor_idx, int(MOTOR_PROFILE_ACCEL_RAD_S2 * ticks))
             self.set_profile_deceleration(
@@ -618,6 +665,24 @@ class OpenCanHandler:
         """
         self._request_signal(OPEN_CAN.ID.READ_MODES, motor_idx)
 
+    def request_profile_diagnostics(self) -> None:
+        """Request the mode and interpolation values used to verify IP.
+
+        Requesting these once per enable edge gives the hardware node a
+        read-back that shows whether the drive accepted IP mode, advertises
+        it in 0x6502, and stored the 0x60C2 period.
+        """
+        for motor_idx in JOINT_MESSAGE_IDS:
+            self.request_modes(motor_idx)
+            self.request_object(
+                motor_idx, _ObjectIndex.SUPPORTED_DRIVE_MODES)
+            self.request_object(
+                motor_idx, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
+                subindex=1)
+            self.request_object(
+                motor_idx, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
+                subindex=2)
+
     def request_object(
         self, motor_idx: ArmJoint, object_index: int, subindex: int = 0
     ) -> bool:
@@ -729,6 +794,38 @@ class OpenCanHandler:
     def decode_modes(self, can_message: Message) -> int | None:
         """Return the modes-of-operation display (0x6061)."""
         return self.decode(OPEN_CAN.ID.READ_MODES, can_message)
+
+    def decode_supported_modes(
+        self, can_message: Message
+    ) -> int | None:
+        """Return the supported-drive-modes bitmask (0x6502)."""
+        return self.decode_raw(
+            can_message, _ObjectIndex.SUPPORTED_DRIVE_MODES, signed=False)
+
+    def decode_interpolation_time(
+        self, can_message: Message
+    ) -> tuple[int, int] | None:
+        """Return ``(subindex, value)`` from a 0x60C2 upload response."""
+        try:
+            subindex = int(can_message.signals["EMPTY"].value)
+        except KeyError:
+            return None
+        value = self.decode_raw(
+            can_message, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
+            signed=True, subindex=subindex)
+        if value is None:
+            return None
+        return subindex, value
+
+    @staticmethod
+    def describe_supported_modes(mask: int) -> str:
+        """Return a comma-separated list of the CiA 402 modes in *mask*."""
+        names = {
+            0: "PP", 1: "VL", 2: "PV", 3: "TQ", 5: "HM",
+            6: "IP", 7: "CSP", 8: "CSV", 9: "CST",
+        }
+        enabled = [name for bit, name in names.items() if mask & (1 << bit)]
+        return ", ".join(enabled) if enabled else "none"
 
     def decode_raw(
         self, can_message: Message, object_index: int,

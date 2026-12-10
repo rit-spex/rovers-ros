@@ -296,7 +296,10 @@ def test_locked_joint_does_not_mask_a_stall_in_free_joints():
     locked = [False, True, False, False, False]
     measured = list(HOMING_TARGET)
 
-    for _ in range(120):
+    # 25 Hz needs more cycles than the old 30 Hz rate before the reference
+    # lead crosses the stall threshold; keep the loop time-based rather than
+    # tied to a rate-specific cycle count.
+    for _ in range(int(6.0 / DT)):
         controller.observe(measured)
         if not controller.update_teleop(
                 (0.0, 0.5, 0.0, 0.0, 0.0, 0.0),

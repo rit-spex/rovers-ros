@@ -175,7 +175,8 @@ The real-hardware CAN boundary. It receives joint targets and routes each one
 to the backend that owns that motor:
 
 - **OpenCAN** (base, shoulder, elbow) through `open_can_handler.py`, which
-  handles CiA 402 SDO frames, tick conversion, profile configuration,
+  handles CiA 402 SDO frames, tick conversion, Interpolated Position (IP)
+  configuration (`0x60C1` target stream and `0x60C2` interpolation period),
   enable/speed frames, and position reads.
 - **Standard CAN** (wrist bend, wrist twist, gripper, solenoid) directly in
   the node using `MOVE_WRIST`, `MOVE_CLAW`, and `MOVE_SOLENOID`.
@@ -199,6 +200,13 @@ Outputs:
 | `/ARM/JOINT/CURRENT_VELOCITY_*` | `std_msgs/Float32` | OpenCAN joint velocity feedback [rad/s] |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied torque level; republished periodically for late subscribers |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
+
+The three OpenCAN joints run IP mode at the 25 Hz arm control rate. The host
+streams target positions through `0x60C1` and the drive interpolates between
+them over the 40 ms `0x60C2` period, so motion stays continuous between
+control ticks instead of snapping to each position step. On every enable edge
+the node reads back `0x6061`, `0x6502`, and `0x60C2` and logs the active mode,
+supported drive modes, and interpolation period.
 
 Safety behaviour:
 

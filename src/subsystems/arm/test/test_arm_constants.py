@@ -21,7 +21,10 @@ from helpers.arm_constants import (
     JOINT_CURRENT_TOPICS,
     JOINT_TARGET_TOPICS,
     MECHANICAL_LIMITS,
+    MOTOR_INTERPOLATION_TIME_EXPONENT,
+    MOTOR_INTERPOLATION_TIME_VALUE,
     MOTOR_JOINT_NAMES,
+    MOTOR_PROFILE_MODE,
     TARGET_ANGLE_TOPICS,
     TELEOP_PUBLISH_RATE_HZ,
     TELEOP_WATCHDOG_RATE_HZ,
@@ -107,3 +110,11 @@ def test_control_rates_come_from_one_source():
     assert ACTION_OUTPUT_RATE_HZ == CONTROL_RATE_HZ
     # The teleop watchdog is a liveness check, not a second control clock.
     assert TELEOP_WATCHDOG_RATE_HZ < CONTROL_RATE_HZ
+
+
+def test_open_can_joints_use_ip_mode_at_the_control_rate():
+    """The OpenCAN drives interpolate over exactly one control period."""
+    assert MOTOR_PROFILE_MODE == 7  # CiA 402 Interpolated Position
+    period = (MOTOR_INTERPOLATION_TIME_VALUE
+              * 10.0 ** MOTOR_INTERPOLATION_TIME_EXPONENT)
+    assert period == pytest.approx(DT)
