@@ -293,9 +293,16 @@ class ArmTeleopNode(Node):
                 self.get_logger().info(
                     f"Teleop axis '{axis}' refreshed; input live again")
         self.__stale_published = False
-        # Cap the publish cadence at the control rate; a faster basestation
-        # stream should not flood the planner with duplicate samples.
-        if now - self.__last_publish_at >= self.__publish_period * 0.9:
+        # A release must always reach the planner.  The basestation sends
+        # only a short burst of zero samples when the stick returns to
+        # rest, so the rate gate below could otherwise swallow the only
+        # stop sample and leave the last velocity latched until the
+        # watchdog fires.  Publish an idle sample immediately instead.
+        idle = not any(self.__axes.values())
+        # Cap the moving publish cadence at the control rate; a faster
+        # basestation stream should not flood the planner with duplicate
+        # samples.
+        if idle or now - self.__last_publish_at >= self.__publish_period * 0.9:
             self.__publish_commands()
 
     def __watchdog(self):

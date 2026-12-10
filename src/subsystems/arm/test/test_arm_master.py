@@ -515,6 +515,22 @@ def test_zero_teleop_does_not_change_ownership():
     assert not node._ArmMasterNode__velocity_publisher.messages
 
 
+def test_teleop_release_zero_is_forwarded_while_teleop_owns():
+    node = _make_node()
+    node._ArmMasterNode__control_source = ArmControlSource.TELEOP
+
+    node._ArmMasterNode__on_teleop_velocity(Velocity())
+
+    assert len(node._ArmMasterNode__velocity_publisher.messages) == 1
+    forwarded = node._ArmMasterNode__velocity_publisher.messages[0]
+    assert forwarded.linear_x == 0.0
+    assert forwarded.linear_y == 0.0
+    assert forwarded.linear_z == 0.0
+    assert forwarded.angular_x == 0.0
+    assert forwarded.angular_y == 0.0
+    assert forwarded.angular_z == 0.0
+
+
 def test_teleop_priority_needs_a_ready_arm_and_no_estop():
     node = _make_node(ready=False)
 

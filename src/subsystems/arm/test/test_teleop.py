@@ -253,6 +253,19 @@ def test_axes_samples_are_throttled_to_the_control_rate():
     assert node._ArmTeleopNode__velocity_publisher.messages == []
 
 
+def test_release_is_published_immediately_despite_the_rate_gate():
+    """The only zero sample after a release must not be rate-limited away."""
+    node = _make_node({"x": RAW_MAX})
+    node._ArmTeleopNode__last_publish_at = time.monotonic()
+
+    node._ArmTeleopNode__on_axes_received(SpaceMouseAxes())
+
+    velocity = node._ArmTeleopNode__velocity_publisher.messages[-1]
+    assert velocity.linear_x == 0.0
+    assert velocity.linear_y == 0.0
+    assert velocity.linear_z == 0.0
+
+
 def test_watchdog_publishes_zero_once_when_the_axes_go_stale():
     node = _make_node({})
     node._ArmTeleopNode__input_timeout = 0.5

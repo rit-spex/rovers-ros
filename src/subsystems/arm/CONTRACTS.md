@@ -454,7 +454,9 @@ Teleop is the manual override. A nonzero teleop sample is an implicit
 ownership request: the arm master MUST grant TELEOP, cancel an active action,
 and drop any latched co-bot, calibration, typing, or auto pose before
 forwarding the velocity. Zero samples are idle input and MUST NOT change
-ownership.
+ownership. While teleop owns the arm, the master MUST still forward zero
+samples so the planner receives the release immediately; dropping them makes
+the planner coast until its velocity timeout.
 
 ### 7.2 Planner / typing / future pose producers
 

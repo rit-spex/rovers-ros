@@ -527,6 +527,9 @@ Outputs:
 Shaping is owned by the node and its shared constants:
 
 - Identity per-axis signs (the basestation normalizes device orientation), deadzone with entry hysteresis, and a power curve.
+- A release sample is published immediately even if it lands inside the
+  normal control-rate window, so the stop cannot be lost when the
+  basestation's short zero burst ends.
 - A dropout hold bridges brief zero samples; an axis that stops refreshing
   is zeroed after `TELEOP_INPUT_TIMEOUT_SEC`.
 - Linear and angular vectors are scaled to unit magnitude before the

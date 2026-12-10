@@ -461,14 +461,17 @@ class ArmMasterNode(Node):
         Teleop is the operator's direct manual input, so any real
         deflection preempts the other motion owners.  That includes the
         action driver, co-bot, calibration, typing, and auto.  A zero
-        sample is idle input and changes nothing.
+        sample is idle input and changes no ownership, but it must still
+        reach the planner while teleop owns the arm.  Dropping it there
+        makes the planner coast on its last nonzero velocity until the
+        staleness timeout, which shows up as a multi-second stop.
         """
         if self.__estop or not self.__ready:
             return
-        if not self.__teleop_has_motion(msg):
-            return
-        self.__claim_teleop_priority()
-        self.__velocity_publisher.publish(msg)
+        if self.__teleop_has_motion(msg):
+            self.__claim_teleop_priority()
+        if self.__control_source == ArmControlSource.TELEOP:
+            self.__velocity_publisher.publish(msg)
 
     @staticmethod
     def __teleop_has_motion(msg):

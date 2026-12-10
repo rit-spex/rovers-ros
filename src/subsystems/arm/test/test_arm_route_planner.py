@@ -233,6 +233,25 @@ def test_teleop_publishes_while_active_and_then_one_stop_pose():
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == stopped
 
 
+def test_teleop_release_stops_well_inside_one_second():
+    """A forwarded zero must end the ramp within the operator's stop budget."""
+    node = _make_node()
+    _set_velocity(node, angular=(0.0, 0.0, 0.2))
+    for _ in range(30):
+        node._ArmRoutePlanner__update(DT)
+    assert node._ArmRoutePlanner__arm.teleop_motion_active
+
+    cycles = 0
+    while (node._ArmRoutePlanner__arm.teleop_motion_active
+           and cycles < int(1.0 / DT) + 1):
+        _set_velocity(node)  # master forwards a fresh zero every cycle
+        node._ArmRoutePlanner__update(DT)
+        cycles += 1
+
+    assert not node._ArmRoutePlanner__arm.teleop_motion_active
+    assert cycles * DT < 1.0
+
+
 def test_idle_input_clears_a_stalled_teleop_without_publishing():
     node = _make_node()
     node._ArmRoutePlanner__arm._teleop_stalled = True
