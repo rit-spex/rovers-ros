@@ -12,6 +12,9 @@ def test_just_pressed_maps_edge_actions():
     assert arm_command_for("flip", ARM_STATE_JUST_PRESSED) == "flip"
     assert arm_command_for("rest", ARM_STATE_JUST_PRESSED) == "toggle_resting"
     assert arm_command_for("cobot", ARM_STATE_JUST_PRESSED) == "cobot"
+    assert arm_command_for("typing", ARM_STATE_JUST_PRESSED) == "typing"
+    assert arm_command_for(
+        "calibration", ARM_STATE_JUST_PRESSED) == "calibration"
     assert arm_command_for(
         "toggle_joint_lock_2", ARM_STATE_JUST_PRESSED
     ) == "toggle_joint_lock:2"

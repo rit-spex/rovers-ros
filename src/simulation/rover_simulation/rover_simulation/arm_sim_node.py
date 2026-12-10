@@ -38,6 +38,7 @@ from helpers.arm_constants import (
     ArmJoint,
     CURRENT_ANGLE_TOPICS,
     CURRENT_VELOCITY_TOPICS,
+    DT,
     ESTOP_TOPIC,
     HOMING_TARGET,
     PRIMARY_JOINT_NAMES,
@@ -51,7 +52,7 @@ from helpers.gravity import GravityModel
 # The simulated arm is kinematic.  Commands are forwarded directly and the
 # published current angle is the commanded target; there is no arm PID.
 LIMIT_TOLERANCE_RAD = 1e-4
-TICK_PERIOD_SEC = 1.0 / 30.0
+TICK_PERIOD_SEC = DT
 
 # Joint order is the same as rover_simulation/config/my_controllers.yaml.
 GAZEBO_JOINTS = [

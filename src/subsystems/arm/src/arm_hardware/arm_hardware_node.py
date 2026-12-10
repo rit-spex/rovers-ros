@@ -43,7 +43,7 @@ from .open_can_handler import OpenCanHandler
 # request with the same angle, and suppressing those samples would look like a
 # dead feedback path.  A late subscriber still needs the periodic refresh so an
 # arm that is not being polled (or an unchanged joint) initializes.
-FEEDBACK_REFRESH_CYCLES = 20
+FEEDBACK_REFRESH_CYCLES = max(1, int(round(1.0 / DT)))
 
 # While the arm is disabled or E-stopped the drive is still expected to hold
 # its measured pose.  Re-assert that hold and the enable controlword at this
@@ -117,8 +117,8 @@ class ArmHardwareNode(Node):
         )
 
         # Request OpenCAN positions at the controller rate.  The feedback
-        # path used to run at 2 Hz, which left the 20 Hz controller working
-        # from stale angles for several cycles.
+        # path used to run slower than the control loop, which left the
+        # planner working from stale angles for several cycles.
         self.create_timer(
             timer_period_sec=DT,
             callback=self.request_position,

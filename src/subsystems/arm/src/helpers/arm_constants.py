@@ -129,6 +129,9 @@ ARM_COMMAND_TOPIC = "/ARM/COMMAND"
 # Basestation toggle for compliant manual guidance.  The master owns the
 # TELEOP <-> COBOT transition.
 COBOT_TOGGLE_COMMAND = "cobot"
+# Basestation toggles for automatic typing and gravity calibration.
+TYPING_TOGGLE_COMMAND = "typing"
+CALIBRATION_TOGGLE_COMMAND = "calibration"
 END_EFFECTOR_COMMANDS = {
     "gripper_up",
     "gripper_down",
@@ -315,7 +318,11 @@ def is_planner_command(command):
 # Control timing
 # =============================================================================
 
-DT = 0.05  # Arm control period [s], shared by all nodes
+# One control rate for every arm node and the simulation bridge.  Nodes
+# publish and advance their ramps at DT; nothing in the arm stack should
+# hard-code its own period.
+CONTROL_RATE_HZ = 30.0
+DT = 1.0 / CONTROL_RATE_HZ  # Arm control period [s], shared by all nodes
 
 # On a cold write path (first pose after construction or reset) a target
 # this close to the measured pose is adopted as the ramp reference instead
@@ -348,8 +355,13 @@ SAFETY_MAX_ACCEL_RAD_S2 = [
 # a dead link can be told apart from a held stick.
 TELEOP_INPUT_TIMEOUT_SEC = 0.5
 
-# Teleop republish rate.
-TELEOP_PUBLISH_RATE_HZ = 50.0
+# Teleop republish rate.  Kept equal to the control rate so the planner does
+# not sample a stream at a different cadence than it integrates.
+TELEOP_PUBLISH_RATE_HZ = CONTROL_RATE_HZ
+
+# Liveness check only.  The node publishes a zero once when the axes go
+# stale; this timer is not a control clock.
+TELEOP_WATCHDOG_RATE_HZ = 5.0
 
 # One liveness window for every pose-like stream in the arm path: producer
 # poses, the action driver's state heartbeat, and the master's authorized
@@ -469,10 +481,9 @@ WAYPOINT_TOL = math.radians(1.0)
 ACTION_MOVE_SPEED_RAD_S = math.radians(25.0) * 0.8
 
 # The action driver republishes its current setpoint at this rate between
-# control ticks.  The requirement is at least 20 Hz; the control ramp itself
-# advances at DT (20 Hz), so this margin keeps the output stream above it
-# even when the executor is momentarily busy.
-ACTION_OUTPUT_RATE_HZ = 50.0
+# control ticks.  The control ramp itself advances at DT, so keep the output
+# at the same rate as the rest of the arm stack.
+ACTION_OUTPUT_RATE_HZ = CONTROL_RATE_HZ
 
 # Pose-region tolerances used by the action driver.
 ZENITH_ANGLE_TOL = math.radians(5.0)
@@ -488,9 +499,9 @@ GRIPPER_MAX_ANGLE = math.pi / 2
 GRIPPER_JOG_RATE = math.radians(10)  # [rad/s]
 GRIPPER_JOG_TIMEOUT_SEC = 0.25
 
-# The SpaceMouse sensitivity is expressed in inches per control cycle, but a
-# ROS velocity is metres per second.  Keep the unit conversion in the shared
-# geometry package rather than duplicating the constant.
+# The SpaceMouse sensitivity is expressed in physical units per second, so
+# changing CONTROL_RATE_HZ does not change how fast the arm moves.  The teleop
+# node converts inches to metres; the planner integrates with its measured dt.
 METERS_PER_INCH = geometry.METERS_PER_INCH
 
 
@@ -507,8 +518,10 @@ SPACEMOUSE_AXES_TOPIC = "/BASESTATION/spacemouse/axes"
 # The basestation owns the physical device orientation and applies the axis
 # signs before publishing, so the rover consumes every axis as-is.
 
-TRANSLATION_SENS = 0.24       # SpaceMouse translation scale [in/unit]
-ROTATION_SENS = 0.016         # SpaceMouse rotation scale [rad/unit]
+# Full-stick speeds.  These were 0.24 in and 0.016 rad at the legacy control
+# period; expressed per second they preserve the same physical feel at any rate.
+TRANSLATION_SENS = 4.8        # SpaceMouse translation scale [in/s]
+ROTATION_SENS = 0.32          # SpaceMouse rotation scale [rad/s]
 
 # The SpaceMouse reports raw HID values up to about +/-350 (some models a
 # little higher).  Normalizing against 350 uses the full stick throw; values

@@ -285,11 +285,18 @@
 
     <!-- Joint 2, shoulder pitch. Lower and upper stops match the shared
          hardware envelope so the resting collapse can reach its stalls. -->
+    <!-- The pitch joints below use the same zero reference as
+         helpers/kinematics/model.py.  The link geometry is drawn along the
+         old CAD axes, so the shoulder carries a +90 degree pitch offset and
+         the elbow -90 degrees, with the pitch axes negated.  That makes the
+         same joint vector produce the same physical pose as the IK model
+         (and keeps the home pose unchanged).  Do not "fix" the axis signs
+         back without re-deriving the offsets. -->
     <joint name="arm_shoulder_joint" type="revolute">
         <parent link="arm_shoulder_link"/>
         <child link="arm_upper_link"/>
-        <origin xyz="0 0.078 0" rpy="0 0 0"/>
-        <axis xyz="0 1 0"/>
+        <origin xyz="0 0.078 0" rpy="0 ${PI / 2} 0"/>
+        <axis xyz="0 -1 0"/>
         <limit lower="${-10 * PI / 180}" upper="${178 * PI / 180}"
                effort="${float($(arg arm_shoulder_effort))}" velocity="1.2"/>
         <dynamics damping="2.0" friction="0.8"/>
@@ -360,8 +367,8 @@
     <joint name="arm_elbow_joint" type="revolute">
         <parent link="arm_elbow_motor_link"/>
         <child link="arm_forearm_link"/>
-        <origin xyz="0 -0.025 0" rpy="0 0 0"/>
-        <axis xyz="0 1 0"/>
+        <origin xyz="0 -0.025 0" rpy="0 ${-PI / 2} 0"/>
+        <axis xyz="0 -1 0"/>
         <limit lower="${-3 * PI / 4}" upper="${160 * PI / 180}"
                effort="${float($(arg arm_elbow_effort))}" velocity="1.5"/>
         <dynamics damping="1.2" friction="0.4"/>
@@ -417,7 +424,7 @@
         <parent link="arm_forearm_link"/>
         <child link="arm_wrist_bend_link"/>
         <origin xyz="${forearm_length} 0 0" rpy="0 0 0"/>
-        <axis xyz="0 1 0"/>
+        <axis xyz="0 -1 0"/>
         <limit lower="${-PI / 6}" upper="${PI / 6}"
                effort="${float($(arg arm_wrist_effort))}" velocity="2.5"/>
         <dynamics damping="0.3" friction="0.1"/>

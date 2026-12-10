@@ -354,7 +354,10 @@ Behaviour:
 - `/ARM/READY` requires no E-stop, an enabled arm, OpenCAN torque on, and
   fresh feedback from all five measured joints. The master never publishes
   `/ESTOP` or `/ARM/STATE/ENABLED`.
-- Teleop velocity is forwarded only while teleop owns a ready arm.
+- Any nonzero teleop sample on a ready, non-E-stopped arm claims teleop
+  ownership. It cancels an active action and clears the co-bot, calibration,
+  typing, and auto latches before the velocity is forwarded. Teleop is the
+  manual override, so it does not need a separate control request.
 - An action pose is authorized only while the action driver reports an active
   state; an active action blocks planner fallback.
 - The master owns joint locks and the effective limit mode, including the
@@ -543,8 +546,8 @@ node still owns base, shoulder, and elbow.
 
 - Publishes `TEENSY_HEARTBEAT` at 10 Hz so `master_node` can consider the arm
   alive.
-- Publishes `READ_WRIST_BEND` and `READ_WRIST_TWIST` at 20 Hz with both wrists
-  pinned at `0 rad`.
+- Publishes `READ_WRIST_BEND` and `READ_WRIST_TWIST` at the arm control rate
+  with both wrists pinned at `0 rad`.
 - Follows `/ARM/STATE/ENABLED` and the raw `CAN/TX/ARM/ENABLE_ARM` frame.
 - Disables while `/ESTOP` is asserted.
 

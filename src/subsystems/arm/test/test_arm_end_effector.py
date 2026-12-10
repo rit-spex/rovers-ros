@@ -8,6 +8,7 @@ from std_msgs.msg import Bool, Float32, String
 
 from arm_end_effector.arm_end_effector_node import ArmEndEffectorNode
 from helpers.arm_constants import (
+    DT,
     GRIPPER_JOG_RATE,
     GRIPPER_MAX_ANGLE,
     GRIPPER_MIN_ANGLE,
@@ -78,7 +79,7 @@ def test_gripper_jog_advances_and_clamps():
     for _ in range(3):
         node._ArmEndEffectorNode__update_gripper_jog()
     assert node._ArmEndEffectorNode__gripper_target == pytest.approx(
-        3 * GRIPPER_JOG_RATE * 0.05)
+        3 * GRIPPER_JOG_RATE * DT)
 
     node._ArmEndEffectorNode__gripper_target = GRIPPER_MAX_ANGLE - 0.01
     for _ in range(5):

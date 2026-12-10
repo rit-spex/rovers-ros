@@ -25,6 +25,7 @@ from helpers.arm_constants import (
     ACTION_ACTIVE_ZENITH,
     ACTION_MOVE_SPEED_RAD_S,
     ARM_POSE_SOURCE_ACTION_DRIVER,
+    DT,
     HOMING_TARGET,
     RESTING_CROUCH_TARGET,
     ArmControlSource,
@@ -123,12 +124,12 @@ def _send(node, command):
     node._on_command(String(data=command))
 
 
-def _run_cycles(node, count=40):
+def _run_cycles(node, count=90):
     """Advance enough control cycles for a short move to arrive."""
     for _ in range(count):
         if node.active != ACTION_ACTIVE_IDLE and node.ready:
             node.admitted = node.active
-        node._update()
+        node._update(DT)
 
 
 def test_homing_publishes_an_action_pose_and_release_stops_it():
@@ -283,11 +284,11 @@ def test_flip_pauses_on_release_and_resumes_from_the_goal():
     assert node.active == ACTION_ACTIVE_FLIPPING
     goal = list(node.move.state.goal)
 
-    node._update()
+    node._update(DT)
     _send(node, "flip_release")
     assert node.move.state.pausing
 
-    node._update()
+    node._update(DT)
     assert node.active == ACTION_ACTIVE_IDLE
     assert node.move.state.goal == pytest.approx(goal)
 
@@ -366,7 +367,7 @@ def test_zenith_repeat_starts_the_controlled_exit():
     _send(node, "zenith")
     assert node.active == ACTION_ACTIVE_ZENITH
 
-    node._update()
+    node._update(DT)
     _send(node, "zenith")
     assert node.move.state.exiting
 
@@ -428,7 +429,7 @@ def test_action_waits_for_arm_ready():
     node.ready = False
 
     _send(node, "flip")
-    node._update()
+    node._update(DT)
 
     assert not node._pose_publisher.messages
 
@@ -444,7 +445,7 @@ def test_action_holds_current_setpoint_until_the_master_limit_mode():
     node.limit_mode = ArmLimitMode.PNP_NORMAL
 
     _send(node, "flip")
-    node._update()
+    node._update(DT)
 
     # The action may not publish a moving pose before admission.
     assert not node._pose_publisher.messages
@@ -463,7 +464,7 @@ def test_resting_holds_current_setpoint_until_the_resting_limit_mode():
     node.limit_mode = ArmLimitMode.FULL_RANGE
 
     _send(node, "resting")
-    node._update()
+    node._update(DT)
 
     assert node.active == ACTION_ACTIVE_RESTING
     assert not node._pose_publisher.messages
@@ -645,14 +646,14 @@ def test_flip_resume_does_not_back_step_to_lagging_feedback():
     moving = node._pose_publisher.messages[-1].shoulder
 
     _send(node, "flip_release")
-    node._update()
+    node._update(DT)
     assert node.active == ACTION_ACTIVE_IDLE
 
     # A real pause is long enough for measured feedback to lag the frozen
     # command.  Resume must continue from the command, not step back.
     node.measured[shoulder] = moving - math.radians(5.0)
     _send(node, "flip")
-    node._update()
+    node._update(DT)
 
     resumed = node._pose_publisher.messages[-1].shoulder
     assert resumed >= moving - 1e-9
@@ -687,12 +688,12 @@ def test_cancel_command_clears_a_remembered_flip_goal():
     _send(node, "flip")
     _run_cycles(node, count=2)
     _send(node, "flip_release")
-    node._update()
+    node._update(DT)
     assert node.active == ACTION_ACTIVE_IDLE
     assert node.move.state.goal is not None
 
     node._on_cancel(String(data="cancel"))
-    node._update()
+    node._update(DT)
 
     assert node.active == ACTION_ACTIVE_IDLE
     assert node.move.state.goal is None
@@ -725,7 +726,7 @@ def test_resting_advances_its_own_setpoint_rather_than_the_final_goal():
 
     _send(node, "resting")
     node.admitted = node.active
-    node._update()
+    node._update(DT)
 
     pose = node._pose_publisher.messages[-1]
     assert pose.shoulder != pytest.approx(RESTING_CROUCH_TARGET[1])
@@ -753,16 +754,16 @@ def test_brief_ready_loss_does_not_abort_the_action():
     node = _make_node()
     _send(node, "homing")
     node.admitted = ACTION_ACTIVE_HOMING
-    node._update()
+    node._update(DT)
     assert node._motion_started
 
     node.ready = False
     node._not_ready_since = time.monotonic()
-    node._update()
+    node._update(DT)
     assert node.active == ACTION_ACTIVE_HOMING
 
     node._not_ready_since = time.monotonic() - 10.0
-    node._update()
+    node._update(DT)
     assert node.active == ACTION_ACTIVE_IDLE
 
 

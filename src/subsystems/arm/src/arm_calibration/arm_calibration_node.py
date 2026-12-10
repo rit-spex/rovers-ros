@@ -41,10 +41,11 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
-from std_msgs.msg import Bool, Float32, UInt8
+from std_msgs.msg import Bool, Float32, String, UInt8
 
 from custom_interfaces.msg import ArmJointsPose
 from helpers.arm_constants import (
+    ARM_COMMAND_TOPIC,
     ARM_CONTROL_REQUEST_TOPIC,
     ARM_CONTROL_SOURCE_TOPIC,
     ARM_JOINTS_REQUEST_TOPIC,
@@ -53,6 +54,7 @@ from helpers.arm_constants import (
     CALIBRATION_ANGLE_TOL_RAD,
     CALIBRATION_DWELL_SEC,
     CALIBRATION_MAX_JOINT_SPEED_RAD_S,
+    CALIBRATION_TOGGLE_COMMAND,
     DT,
     ESTOP_TOPIC,
     JOINT_CURRENT_TOPICS,
@@ -124,6 +126,8 @@ class ArmCalibrationNode(Node):
             Bool, ARM_READY_TOPIC, self.__on_ready, 10)
         self.create_subscription(
             Bool, ESTOP_TOPIC, self.__on_estop, 10)
+        self.create_subscription(
+            String, ARM_COMMAND_TOPIC, self.__on_command, 10)
 
         self.create_timer(DT, self.__update)
         self.get_logger().info(
@@ -162,6 +166,20 @@ class ArmCalibrationNode(Node):
             self.__source = ArmControlSource(int(msg.data))
         except ValueError:
             self.__source = None
+
+    def __on_command(self, msg: String):
+        """Start, stop, or restart the calibration sequence."""
+        if msg.data.strip() != CALIBRATION_TOGGLE_COMMAND:
+            return
+        if self.__state in (MOVING, DWELL):
+            self.__abort("operator stopped calibration")
+            return
+        self.__pose_index = 0
+        self.__state = WAIT_FOR_SOURCE
+        self.__state_since = time.monotonic()
+        self.__last_control_request = 0.0
+        self.__request_source(ArmControlSource.CALIBRATION)
+        self.get_logger().info("Calibration start requested")
 
     def __on_ready(self, msg: Bool):
         """Track readiness."""

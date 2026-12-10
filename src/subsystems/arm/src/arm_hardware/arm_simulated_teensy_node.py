@@ -20,7 +20,7 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from std_msgs.msg import Bool
 
-from helpers.arm_constants import ArmJoint, ESTOP_TOPIC
+from helpers.arm_constants import ArmJoint, DT, ESTOP_TOPIC
 from constants.CAN_constants import (
     CAN_MESSAGE_IDS,
     TEENSY_CAN_MESSAGES,
@@ -30,8 +30,10 @@ from constants.can_encoding import TeensyCommunication
 from constants.can_frames import build_can_frame
 from custom_interfaces.msg import Can
 
-# Heartbeat and wrist feedback rates.
-POSITION_PERIOD_SEC = 0.05
+# Heartbeat and wrist feedback rates.  Position feedback follows the shared
+# control period so the master and planner see the wrist at the same cadence
+# as the OpenCAN joints.
+POSITION_PERIOD_SEC = DT
 HEARTBEAT_PERIOD_SEC = 0.1
 
 # The wrist joints this node owns.
