@@ -84,6 +84,7 @@ def _make_node(current_angles):
         index: _Publisher() for index in CURRENT_VELOCITY_TOPICS
     }
     node._ArmSimNode__torque_state_publisher = _Publisher()
+    node._ArmSimNode__armed_publisher = _Publisher()
     node.logger = _Log()
     node.get_logger = lambda: node.logger
     return node
