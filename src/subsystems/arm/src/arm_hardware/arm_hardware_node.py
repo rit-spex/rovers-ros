@@ -767,9 +767,12 @@ class ArmHardwareNode(Node):
         """Advance the paced IP configuration / enable handshake.
 
         Runs one step per control cycle so each SDO has time to be processed.
-        The arm stays disabled until every drive answers 0x6061 with mode 7
-        and the CiA 402 enable sequence (0x06 -> 0x07 -> 0x0F -> 0x1F, with
-        bit 4 enabling the interpolator) is sent.
+        The drive is never explicitly disabled: if it was enabled before the
+        enable request it keeps torque while the mode and interpolation
+        period are updated.  The arm only starts accepting motion targets
+        after every drive answers 0x6061 with mode 7, the measured pose has
+        been written to 0x60C1:01, and the 0x1F controlword (Enable
+        Operation + Enable Interpolation) has been sent.
         """
         if self.__ip_config_step >= 0:
             if self.__ip_config_wait > 0:
@@ -777,20 +780,17 @@ class ArmHardwareNode(Node):
                 return
 
             if self.__ip_config_step == 0:
-                # Disable while changing the operating mode.
-                self.__open_can.set_controlword(0)
-            elif self.__ip_config_step == 1:
                 for motor_idx in JOINT_MESSAGE_IDS:
                     self.__open_can.set_mode(
                         motor_idx, MOTOR_PROFILE_MODE)
-            elif self.__ip_config_step == 2:
+            elif self.__ip_config_step == 1:
                 for motor_idx in JOINT_MESSAGE_IDS:
                     self.__open_can.set_interpolation_time(
                         motor_idx,
                         MOTOR_INTERPOLATION_TIME_VALUE,
                         MOTOR_INTERPOLATION_TIME_EXPONENT,
                     )
-            elif self.__ip_config_step == 3:
+            elif self.__ip_config_step == 2:
                 self.__ip_mode_seen = {
                     motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
                 # Only the mode read is needed for the handshake.  Keeping
@@ -798,10 +798,10 @@ class ArmHardwareNode(Node):
                 # SDO server with the larger diagnostic set.
                 for motor_idx in JOINT_MESSAGE_IDS:
                     self.__open_can.request_modes(motor_idx)
-                self.__ip_config_step = 4
+                self.__ip_config_step = 3
                 self.__ip_config_wait = IP_MODE_RESPONSE_CYCLES
                 return
-            elif self.__ip_config_step == 4:
+            elif self.__ip_config_step == 3:
                 self.__evaluate_ip_configuration()
                 return
 
@@ -813,26 +813,29 @@ class ArmHardwareNode(Node):
             if self.__ip_enable_wait > 0:
                 self.__ip_enable_wait -= 1
                 return
-            if self.__ip_enable_step == 0:
-                self.__open_can.set_controlword(0x06)  # Shutdown
-            elif self.__ip_enable_step == 1:
-                self.__open_can.set_controlword(0x07)  # Switch on
-            elif self.__ip_enable_step == 2:
-                self.__open_can.set_controlword(0x0F)  # Enable operation
-            elif self.__ip_enable_step == 3:
-                # Bit 4 enables the IP interpolator; without it some drives
-                # stay in operation-enabled but ignore 0x60C1 records.
-                self.__open_can.set_controlword(0x1F)
-                self.__ip_enable_step = -1
-                self.__enable_pending = False
-                self.arm_enabled = True
-                self.get_logger().info("Arm enabled in IP mode (0x1F)")
-                # One-time diagnostic read-back for the log.  It does not
-                # gate motion; the mode handshake already passed.
-                self.__open_can.request_profile_diagnostics()
+            if not self.__measured_open_can_ready():
+                self.get_logger().debug(
+                    "Waiting for OpenCAN angle feedback before enabling IP")
                 return
-            self.__ip_enable_step += 1
-            self.__ip_enable_wait = IP_CONFIG_STEP_CYCLES
+            # Preload the IP target with the current pose so enabling the
+            # interpolator cannot send the arm to zero or a stale target.
+            self.__target_measured_positions()
+            # 0x0F enables operation; bit 4 (0x10) enables interpolation.
+            # Do not first write 0: the drive keeps torque throughout.
+            self.__open_can.set_controlword(0x1F)
+            self.__ip_enable_step = -1
+            self.__enable_pending = False
+            self.arm_enabled = True
+            self.get_logger().info("Arm enabled in IP mode (0x1F)")
+            # One-time diagnostic read-back for the log.  It does not gate
+            # motion; the mode handshake already passed.
+            self.__open_can.request_profile_diagnostics()
+
+    def __measured_open_can_ready(self) -> bool:
+        """Return True once every OpenCAN joint has a measured angle."""
+        return all(
+            math.isfinite(self.__motors_actual_angles[motor_idx])
+            for motor_idx in JOINT_MESSAGE_IDS)
 
     def __evaluate_ip_configuration(self):
         """Check the 0x6061 mode read-back and retry or fail the enable."""
@@ -842,7 +845,7 @@ class ArmHardwareNode(Node):
         if not missing:
             self.get_logger().info(
                 "IP mode confirmed on base, shoulder, and elbow; "
-                "enabling drives")
+                "holding measured pose before enabling")
             self.__ip_config_step = -1
             self.__ip_enable_step = 0
             self.__ip_enable_wait = IP_CONFIG_STEP_CYCLES
@@ -860,7 +863,8 @@ class ArmHardwareNode(Node):
 
         self.get_logger().error(
             f"IP mode not confirmed on {names} after "
-            f"{IP_CONFIG_RETRIES} attempts; arm stays disabled")
+            f"{IP_CONFIG_RETRIES} attempts; leaving the drives in their "
+            f"previous enable state")
         self.__ip_config_step = -1
         self.__enable_pending = False
         self.__enable_failed = True

@@ -1,12 +1,18 @@
 """Tests for the arm hardware node: enable latches and feedback refresh."""
 
+import math
+
 import pytest
 from std_msgs.msg import Bool
 
 from arm_hardware.arm_hardware_node import ArmHardwareNode
 from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
 from constants.can_frames import build_can_frame
-from helpers.arm_constants import ArmJoint, PRIMARY_ARM_JOINTS
+from helpers.arm_constants import (
+    ArmJoint,
+    MOTOR_PROFILE_MODE,
+    PRIMARY_ARM_JOINTS,
+)
 
 
 class _Logger:
@@ -42,6 +48,7 @@ class _Dummy:
         self.held = False
         self.forgot = False
         self.open_can_calls = []
+        self.calls = []
         self.logger = _Logger()
         self._ArmHardwareNode__estop = False
         self._ArmHardwareNode__enable_ignored_logged = False
@@ -70,6 +77,27 @@ class _Dummy:
 
     def _ArmHardwareNode__target_measured_positions(self):
         self.held = True
+        self.calls.append(("hold",))
+
+    def set_mode(self, motor_idx, mode):
+        self.calls.append(("mode", motor_idx, mode))
+
+    def set_interpolation_time(self, motor_idx, value, exponent):
+        self.calls.append(("interp", motor_idx, value, exponent))
+
+    def request_modes(self, motor_idx):
+        self.calls.append(("request_modes", motor_idx))
+
+    def set_controlword(self, value):
+        self.calls.append(("controlword", value))
+
+    def request_profile_diagnostics(self):
+        self.calls.append(("diagnostics",))
+
+    def _ArmHardwareNode__measured_open_can_ready(self):
+        return all(
+            math.isfinite(self._ArmHardwareNode__motors_actual_angles[index])
+            for index in range(3))
 
     def _ArmHardwareNode__forget_targets(self):
         self.forgot = True
@@ -309,6 +337,40 @@ def test_refresh_skips_joints_without_feedback():
     for motor_idx in ArmJoint:
         if motor_idx != ArmJoint.BASE:
             assert publishers[motor_idx].values == []
+
+
+def test_ip_configuration_never_writes_controlword_zero():
+    """Configuring IP must not drop drive torque with a zero controlword."""
+    dummy = _Dummy()
+    dummy._ArmHardwareNode__ip_config_step = 0
+    dummy._ArmHardwareNode__ip_config_wait = 0
+
+    ArmHardwareNode._ArmHardwareNode__advance_ip_sequence(dummy)
+
+    assert ("mode", ArmJoint.BASE, MOTOR_PROFILE_MODE) in dummy.calls
+    assert not any(
+        call[0] == "controlword" and call[1] == 0 for call in dummy.calls)
+
+
+def test_ip_enable_preloads_the_hold_before_enabling_interpolation():
+    """0x1F must not latch a stale target; write the measured pose first."""
+    dummy = _Dummy()
+    dummy._ArmHardwareNode__ip_config_step = -1
+    dummy._ArmHardwareNode__ip_enable_step = 0
+    dummy._ArmHardwareNode__ip_enable_wait = 0
+    dummy._ArmHardwareNode__enable_pending = True
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__motors_actual_angles = [0.0] * len(ArmJoint)
+
+    ArmHardwareNode._ArmHardwareNode__advance_ip_sequence(dummy)
+
+    assert dummy.arm_enabled is True
+    assert dummy._ArmHardwareNode__enable_pending is False
+    hold_index = dummy.calls.index(("hold",))
+    controlword_index = dummy.calls.index(("controlword", 0x1F))
+    assert hold_index < controlword_index
+    assert not any(
+        call[0] == "controlword" and call[1] == 0 for call in dummy.calls)
 
 
 def test_non_finite_target_is_rejected_before_the_envelope_check():

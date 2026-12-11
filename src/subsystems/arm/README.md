@@ -208,7 +208,10 @@ control ticks instead of snapping to each position step. On every enable edge
 the node reads back `0x6061`, `0x6502`, and `0x60C2` and logs the active mode,
 supported drive modes, and interpolation period. If `0x6061` does not report
 mode 7, the node re-sends the IP configuration up to three times and logs an
-error rather than falling back to `0x607A`.
+error rather than falling back to `0x607A`. The handshake never writes a zero
+controlword or otherwise drops torque; before asserting `0x1F` it writes each
+measured joint angle to `0x60C1:01`, so enabling interpolation cannot latch a
+zero or stale target.
 
 Safety behaviour:
 
