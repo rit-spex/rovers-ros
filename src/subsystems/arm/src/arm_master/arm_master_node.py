@@ -117,6 +117,7 @@ from helpers.arm_constants import (
     ARM_ERROR_TOPIC,
     ARM_ERROR_UNKNOWN_COMMAND,
     ARM_FLIPPED_TOPIC,
+    ARM_HARDWARE_ARMED_TOPIC,
     ARM_JOINTS_POSE_TOPIC,
     ARM_JOINTS_REQUEST_TOPIC,
     ARM_JOINT_NAMES,
@@ -234,6 +235,7 @@ class ArmMasterNode(Node):
 
         self.__estop = False
         self.__arm_enabled = False
+        self.__hardware_armed = False
         self.__torque_enabled = False
         self.__drive_faulted = False
         self.__control_source = ArmControlSource.TELEOP
@@ -332,6 +334,9 @@ class ArmMasterNode(Node):
             Bool, ARM_TORQUE_STATE_TOPIC,
             self.__on_torque_state_received, 10)
         self.create_subscription(
+            Bool, ARM_HARDWARE_ARMED_TOPIC,
+            self.__on_hardware_armed_received, 10)
+        self.create_subscription(
             UInt8MultiArray, ARM_DRIVE_FAULT_TOPIC,
             self.__on_drive_fault_received, 10)
         self.create_subscription(
@@ -386,6 +391,14 @@ class ArmMasterNode(Node):
             return
         self.__torque_enabled = enabled
         self.get_logger().info(f"Arm torque level: {enabled}")
+
+    def __on_hardware_armed_received(self, msg: Bool):
+        """Track whether the hardware actually completed its enable sequence."""
+        armed = bool(msg.data)
+        if armed == self.__hardware_armed:
+            return
+        self.__hardware_armed = armed
+        self.get_logger().info(f"Hardware armed: {armed}")
 
     def __on_drive_fault_received(self, msg: UInt8MultiArray):
         """Track the hardware's drive fault state for readiness."""
@@ -910,6 +923,7 @@ class ArmMasterNode(Node):
         ready = (
             not self.__estop
             and self.__arm_enabled
+            and self.__hardware_armed
             and self.__torque_enabled
             and not self.__drive_faulted
             and self.__readiness.ready()

@@ -201,6 +201,7 @@ counter, so a repeated stall is still a visible new event.
 
 - `/ESTOP` is false,
 - the arm is enabled,
+- the hardware reports `/ARM/STATE/HARDWARE_ARMED` true,
 - OpenCAN torque is enabled,
 - `/ARM/STATE/DRIVE_FAULT` is empty (no faulted or not-operation-enabled
   drive),
@@ -421,6 +422,13 @@ final defense-in-depth layer, not a policy owner.
 - MUST publish `/ARM/STATE/DRIVE_FAULT` with the indices of any drive that is
   faulted or has dropped out of Operation Enabled; an empty array means
   healthy.
+- MUST publish `/ARM/STATE/HARDWARE_ARMED` true only after every OpenCAN
+  drive has confirmed mode 7, the interpolation period, and Operation
+  Enabled; the arm master MUST include it in `/ARM/READY`.
+- MUST retry a failed enable sequence while the enable level is still
+  requested and no drive is faulted, without requiring a new operator edge.
+- MUST re-arm after a successful explicit fault reset when the enable level
+  is still requested.
 - MUST NOT arm a drive until every OpenCAN drive reports mode 7 and
   Operation Enabled, and MUST NOT preload a cached position tick that is
   older than the feedback timeout.
@@ -577,6 +585,7 @@ updated together.
 | --- | --- | --- | --- |
 | `/ESTOP` | global rover master | all safety-relevant nodes | Level-triggered stop |
 | `/ARM/STATE/ENABLED` | global rover master | arm master, hardware | Arm enable level |
+| `/ARM/STATE/HARDWARE_ARMED` | hardware | arm master | Hardware completed IP enable |
 | `/ARM/COMMAND` | basestation | arm master, action driver | Partitioned semantic commands |
 | `/ARM/CONTROL/REQUEST` | operator | arm master | Control ownership request |
 | `/ARM/TELEOP/CMD_VELOCITY` | teleop | arm master | Normalized Cartesian intent |

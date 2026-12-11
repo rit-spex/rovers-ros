@@ -200,6 +200,7 @@ Outputs:
 | `/ARM/JOINT/CURRENT_*` | `std_msgs/Float32` | Measured joint angles [rad] |
 | `/ARM/JOINT/CURRENT_VELOCITY_*` | `std_msgs/Float32` | OpenCAN joint velocity feedback [rad/s] |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied torque level; republished periodically for late subscribers |
+| `/ARM/STATE/HARDWARE_ARMED` | `std_msgs/Bool` | True only after IP mode and Operation Enabled are confirmed; gates `/ARM/READY` |
 | `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | Faulted / not-operation-enabled OpenCAN joint indices; empty = healthy |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
 
@@ -212,11 +213,17 @@ and write `0x1F` (Enable Operation + Enable Interpolation). It then requests
 `0x6041` and only arms the node when every drive reports Operation Enabled
 (bit 2). If a drive is still in Profile Position, controlword bit 4 there is a
 new set-point and the zero target would move the arm, so any missing
-confirmation leaves the drives on `0x0F` and retries on the next enable level.
+confirmation leaves the drives on `0x0F` and schedules another attempt after
+`ENABLE_RETRY_SEC` (0.5 s). The global master also republishes the enable level
+at 1 Hz, so a failed sequence recovers without a new operator edge. The node
+publishes `/ARM/STATE/HARDWARE_ARMED` only after the sequence succeeds, and the
+arm master includes that level in `/ARM/READY`.
 It then streams target positions through `0x60C1:01` every control cycle, even
 when the target is unchanged, so a drive's interpolation buffer never starves;
 the drive interpolates continuously between control ticks instead of snapping
-to each position step.
+to each position step. If no target has been cached yet (immediately after the
+enable seed), the stream writes the fresh measured tick instead, keeping a
+zero-motion point in the buffer without reintroducing a stale target.
 
 The `0x6502` read-back is diagnostic and is requested once after enabling.
 `0x6061`, `0x60C2`, and `0x6041` gate the enable sequence, so the first `0x1F`
@@ -265,7 +272,10 @@ Safety behaviour:
 - Targets are validated against the hardware safety envelope: the union of
   the normal calibration and the resting pad. The master owns the active
   limit mode; the hardware only rejects anything outside the physical
-  envelope.
+  envelope. The OpenCAN handler also checks the converted tick value against
+  that motor's calibrated tick window, which is what makes a past-180-degree
+  or multi-turn measured pose consistent instead of applying an unrelated
+  +/-360-degree limit.
 - Targets are dropped when the arm is disabled or when an OpenCAN joint is
   torque-disabled. The Teensy-side wrist and gripper stay independent of the
   OpenCAN torque level.
@@ -275,6 +285,9 @@ Safety behaviour:
 - A normal disable (for example a Teensy heartbeat timeout) also holds the
   measured pose. The hardware follows the master-published torque level; it
   does not own the resting latch, timeout, or restore policy.
+- A failed IP confirmation holds on `0x0F` and retries every 0.5 s while the
+  enable level is still requested and no drive is faulted. A successful fault
+  reset re-arms immediately instead of leaving the drive in Shutdown.
 - While the arm is E-stopped or disabled with torque on, the hold target and
   the drive enable controlword are re-asserted every 200 ms. One dropped SDO
   frame, or a drive that times out a quiet controlword, cannot let the arm
@@ -284,7 +297,9 @@ Safety behaviour:
   topic age stays a true feedback-liveness signal, so a silent drive cannot
   be masked by a stale value.
 - `destroy_node()` makes a best-effort attempt to hold the measured pose
-  instead of disabling the motors, so a node restart does not drop the arm.
+  instead of disabling the motors. `main()` keeps the rclpy context alive
+  through the SIGINT path so that hold can still be published; a shutdown
+  from another thread remains best-effort.
 
 ## `arm_end_effector_node`
 
@@ -389,6 +404,7 @@ Inputs:
 | `/ARM/ACTION/TORQUE_REQUEST` | `std_msgs/Bool` | Torque intent from the action driver |
 | `/ARM/STATE/ENABLED` | `std_msgs/Bool` | Arm enable level from the global rover master |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied OpenCAN torque level from the hardware |
+| `/ARM/STATE/HARDWARE_ARMED` | `std_msgs/Bool` | Hardware completed IP enable; required for `/ARM/READY` |
 | `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | Hardware drive fault/not-ready joint indices; blocks `/ARM/READY` |
 | `/ARM/JOINT/CURRENT_*` | `std_msgs/Float32` | Five measured joint angles [rad] |
 | `/ARM/JOINT/TORQUE_*` | `std_msgs/Float32` | Raw CiA 402 torque for base/shoulder/elbow |
@@ -422,9 +438,9 @@ Behaviour:
   operator's lock list; it only changes which source owns motion.
 - An active action reports `action_driver` ownership; it cannot be requested
   through `/ARM/CONTROL/REQUEST`.
-- `/ARM/READY` requires no E-stop, an enabled arm, OpenCAN torque on, and
-  fresh feedback from all five measured joints. The master never publishes
-  `/ESTOP` or `/ARM/STATE/ENABLED`.
+- `/ARM/READY` requires no E-stop, an enabled arm, the hardware armed level,
+  OpenCAN torque on, and fresh feedback from all five measured joints. The
+  master never publishes `/ESTOP` or `/ARM/STATE/ENABLED`.
 - Any nonzero teleop sample on a ready, non-E-stopped arm claims teleop
   ownership. It cancels an active action and clears the co-bot, calibration,
   typing, and auto latches before the velocity is forwarded. Teleop is the

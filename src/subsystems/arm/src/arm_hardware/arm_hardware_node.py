@@ -8,14 +8,17 @@ a stop.  It never publishes command ownership or limit policy.
 
 import math
 import time
+from functools import partial
 
 from helpers.arm_constants import (
     ArmJoint,
     ARM_DRIVE_FAULT_TOPIC,
     ARM_ENABLED_TOPIC,
     ARM_FAULT_RESET_TOPIC,
+    ARM_HARDWARE_ARMED_TOPIC,
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
+    ENABLE_RETRY_SEC,
     ESTOP_TOPIC, FEEDBACK_TIMEOUT_SEC, FIRE_SOLENOID_TOPIC,
     JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS,
     MOTOR_INTERPOLATION_TIME_EXPONENT, MOTOR_INTERPOLATION_TIME_VALUE,
@@ -92,6 +95,11 @@ class ArmHardwareNode(Node):
         self.arm_enabled = False
         self.__estop = False
         self.__enable_ignored_logged = False
+        # The global master republishes /ARM/STATE/ENABLED at 1 Hz, but the
+        # latch lets a failed sequence retry sooner, lets a successful fault
+        # reset re-arm immediately, and survives a missed edge.
+        self.__enable_requested = False
+        self.__enable_retry_at = 0.0
         # Torque is a hardware execution level owned by the action driver.
         # The hardware follows it and does not latch or time it out.
         self.__torque_enabled = True
@@ -134,7 +142,7 @@ class ArmHardwareNode(Node):
             motor_idx: False for motor_idx in JOINT_MESSAGE_IDS}
         self.__motors_error_code = {
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
-        self.__health_poll_counter = 0
+        self.__health_poll_counter = HEALTH_POLL_CYCLES // 2
         self.__motors_torque = {
             index: float("nan") for index in PRIMARY_ARM_JOINTS}
         self.__motors_current = {
@@ -188,6 +196,7 @@ class ArmHardwareNode(Node):
             callback=self.__refresh_hold,
         )
         self.__publish_torque_state()
+        self.__publish_armed_state()
         self.__publish_fault_state()
 
     def set_arm_motor_publishers(self):
@@ -244,6 +253,12 @@ class ArmHardwareNode(Node):
             qos_profile=10,
         )
 
+        self.__hardware_armed_publisher = self.create_publisher(
+            msg_type=Bool,
+            topic=ARM_HARDWARE_ARMED_TOPIC,
+            qos_profile=10,
+        )
+
         self.__fault_publisher = self.create_publisher(
             msg_type=UInt8MultiArray,
             topic=ARM_DRIVE_FAULT_TOPIC,
@@ -263,43 +278,15 @@ class ArmHardwareNode(Node):
                     qos_profile=10,
                 )
 
-        # create subscribers for the arm motor angle commands
-        self.create_subscription(
-            msg_type=Float32,
-            topic=TARGET_ANGLE_TOPICS[ArmJoint.BASE],
-            callback=self.__base_callback,
-            qos_profile=10,
-        )
-        self.create_subscription(
-            msg_type=Float32,
-            topic=TARGET_ANGLE_TOPICS[ArmJoint.SHOULDER],
-            callback=self.__shoulder_callback,
-            qos_profile=10,
-        )
-        self.create_subscription(
-            msg_type=Float32,
-            topic=TARGET_ANGLE_TOPICS[ArmJoint.ELBOW],
-            callback=self.__elbow_callback,
-            qos_profile=10,
-        )
-        self.create_subscription(
-            msg_type=Float32,
-            topic=TARGET_ANGLE_TOPICS[ArmJoint.WRIST_BEND],
-            callback=self.__wrist_bend_callback,
-            qos_profile=10,
-        )
-        self.create_subscription(
-            msg_type=Float32,
-            topic=TARGET_ANGLE_TOPICS[ArmJoint.WRIST_TWIST],
-            callback=self.__wrist_twist_callback,
-            qos_profile=10,
-        )
-        self.create_subscription(
-            msg_type=Float32,
-            topic=TARGET_ANGLE_TOPICS[ArmJoint.GRIPPER],
-            callback=self.__gripper_callback,
-            qos_profile=10,
-        )
+        # One target subscriber per joint.  Bind the joint with partial so
+        # the callback cannot capture the loop variable late.
+        for joint, topic in TARGET_ANGLE_TOPICS.items():
+            self.create_subscription(
+                msg_type=Float32,
+                topic=topic,
+                callback=partial(self.__target_callback, joint),
+                qos_profile=10,
+            )
         self.create_subscription(
             msg_type=Bool,
             topic=FIRE_SOLENOID_TOPIC,
@@ -412,29 +399,9 @@ class ArmHardwareNode(Node):
         except KeyError:
             return None
 
-    def __base_callback(self, msg: Float32):
-        """Send the requested base angle to the motor."""
-        self.__send_motor_command(ArmJoint.BASE, msg.data)
-
-    def __shoulder_callback(self, msg: Float32):
-        """Send the requested shoulder angle to the motor."""
-        self.__send_motor_command(ArmJoint.SHOULDER, msg.data)
-
-    def __elbow_callback(self, msg: Float32):
-        """Send the requested elbow angle to the motor."""
-        self.__send_motor_command(ArmJoint.ELBOW, msg.data)
-
-    def __wrist_bend_callback(self, msg: Float32):
-        """Send the requested wrist bend angle to the motor."""
-        self.__send_motor_command(ArmJoint.WRIST_BEND, msg.data)
-
-    def __wrist_twist_callback(self, msg: Float32):
-        """Send the requested wrist twist angle to the motor."""
-        self.__send_motor_command(ArmJoint.WRIST_TWIST, msg.data)
-
-    def __gripper_callback(self, msg: Float32):
-        """Send the requested gripper position to the gripper motor."""
-        self.__send_motor_command(ArmJoint.GRIPPER, msg.data)
+    def __target_callback(self, motor_idx: ArmJoint, msg: Float32):
+        """Forward one joint target to the backend that owns it."""
+        self.__send_motor_command(motor_idx, msg.data)
 
     def __fire_solenoid_callback(self, msg: Bool):
         """Fire one solenoid strike on a `true` command.
@@ -560,12 +527,15 @@ class ArmHardwareNode(Node):
         self.__motors_target_angles[motor_idx] = target_angle
 
     def __stream_opencan_targets(self):
-        """Write the cached OpenCAN target every control cycle.
+        """Write a target (or measured hold) to 0x60C1 every control cycle.
 
         IP mode consumes a point from 0x60C1 each interpolation period.  The
         topic callback only caches the newest target, so a steady target is
         still streamed at the control rate instead of being deduplicated
-        away.  Only a fully enabled, IP-confirmed arm streams.
+        away.  When no target is cached (for example immediately after the
+        enable seed), stream the fresh measured tick so the interpolation
+        buffer keeps a zero-motion point.  Only a fully enabled, IP-confirmed
+        arm streams.
         """
         if not self.arm_enabled or not self.__hold_ready:
             return
@@ -575,6 +545,13 @@ class ArmHardwareNode(Node):
             target = self.__motors_target_angles[motor_idx]
             if math.isfinite(target):
                 self.__open_can.send_angle(motor_idx, float(target))
+                continue
+            # Do not substitute a stale tick or an old target here.  A
+            # transient feedback dropout skips this cycle; a real drive
+            # reset is caught by the health poll and the enable path.
+            ticks = self.__fresh_open_can_ticks(motor_idx)
+            if ticks is not None:
+                self.__open_can.hold_ticks(motor_idx, ticks)
 
     def __on_estop_received(self, msg: Bool):
         """Latch or clear the E-STOP and hold the arm's measured pose."""
@@ -594,6 +571,12 @@ class ArmHardwareNode(Node):
         self.__estop = True
         self.get_logger().info("E-STOP latched: holding measured arm pose")
 
+        # A latched stop withdraws the enable request.  The global master
+        # republishes its level, so clearing the stop is enough for a still-
+        # enabled arm to resume; a stray enable while latched is refused.
+        self.__enable_requested = False
+        self.__enable_retry_at = 0.0
+        self.__fault_reset_step = -1
         # Lock the current pose instead of removing torque.  Send each
         # measured position as the new target while the arm is still
         # enabled, so the drives hold where they are and a later re-enable
@@ -601,8 +584,9 @@ class ArmHardwareNode(Node):
         self.__forget_targets()
         self.__target_measured_positions()
         self.arm_enabled = False
-        # Cancel any in-progress IP confirmation; the drives keep holding.
+        # Cancel an in-progress IP confirmation; the drives keep holding.
         self.__ip_enable_step = -1
+        self.__publish_armed_state()
 
     def __on_arm_enable_received(self, msg: Bool):
         """Enable or disable the motors, honouring the E-STOP latch."""
@@ -617,6 +601,8 @@ class ArmHardwareNode(Node):
 
         if not msg.data:
             # Cancel a pending IP confirmation; disabling must stop it.
+            self.__enable_requested = False
+            self.__enable_retry_at = 0.0
             self.__ip_enable_step = -1
             self.__forget_targets()
             if not self.arm_enabled:
@@ -627,10 +613,17 @@ class ArmHardwareNode(Node):
             # targets until the master re-enables the arm.
             self.__target_measured_positions()
             self.arm_enabled = False
+            self.__publish_armed_state()
             self.get_logger().info(
                 "Arm disabled; holding measured pose "
                 "(OpenCAN torque retained)")
             return
+
+        # A fresh edge should not wait out a backoff scheduled by an older
+        # failed attempt.
+        if not self.__enable_requested:
+            self.__enable_retry_at = 0.0
+        self.__enable_requested = True
 
         if self.arm_enabled:
             # The master republishes this level while the arm is enabled.
@@ -643,31 +636,9 @@ class ArmHardwareNode(Node):
             self.__open_can.set_enabled(self.__torque_enabled)
             return
 
-        # A previous enable request is still confirming mode 7.  Let the
-        # control timer advance it; the master republishes this level.
-        if self.__ip_enable_step >= 0:
-            return
-        if self.__fault_reset_step >= 0:
-            return
-
-        # Torque-off is a separate level.  Wait for it instead of enabling
-        # the drives behind the master's back.
-        if not self.__torque_enabled:
-            return
-
-        # Do not preload or enable until every OpenCAN joint has a valid
-        # measured position.  The master republishes enable, so returning
-        # here retries on the next cycle without a separate state machine.
-        if not self.__measured_open_can_ready():
-            self.request_position()
-            self.get_logger().debug(
-                "Waiting for OpenCAN feedback before enabling IP mode")
-            return
-
-        # Confirm mode 7 before 0x1F.  If the drive is still in Profile
-        # Position, controlword bit 4 is a new set-point and 0x1F would move
-        # it to the zero target.
-        self.__start_ip_enable()
+        # Confirm mode 7 before 0x1F.  __maybe_start_enable also retries
+        # from the control timer, so a dropped SDO does not need a new edge.
+        self.__maybe_start_enable()
 
     def __on_torque_enabled_received(self, msg: Bool):
         """Follow the master's OpenCAN torque level.
@@ -688,25 +659,20 @@ class ArmHardwareNode(Node):
         self.__torque_enabled = enabled
         if enabled:
             self.get_logger().info("Torque enabled")
-            if self.arm_enabled:
-                if self.__measured_open_can_ready():
-                    # A torque cycle can follow a drive reset, so confirm IP
-                    # mode and preload the measured pose before enabling.
-                    self.__start_ip_enable()
-                else:
-                    # Leave the drives disabled until feedback arrives.  The
-                    # periodic enable level re-runs the linear sequence.
-                    self.arm_enabled = False
-                    self.__hold_ready = False
-                    self.request_position()
+            self.__enable_retry_at = 0.0
+            if self.__enable_requested:
+                self.__maybe_start_enable()
         else:
             self.get_logger().info("Torque disabled")
             # The only path that removes drive torque: an explicit
             # torque-off request, such as the resting action.
+            self.arm_enabled = False
             self.__ip_enable_step = -1
+            self.__fault_reset_step = -1
             self.__hold_ready = False
             self.__forget_targets()
             self.__open_can.set_enabled(False)
+            self.__publish_armed_state()
         self.__publish_torque_state()
 
     def __refresh_hold(self):
@@ -719,17 +685,19 @@ class ArmHardwareNode(Node):
         """
         if self.arm_enabled and not self.__estop:
             return
-        # Write the hold target first so enabling interpolation can never
-        # consume a stale 0x60C1 value.
-        self.__target_measured_positions()
         if not self.__torque_enabled:
             return
-        # The enable sequence owns the controlword while it confirms mode 7
-        # and Operation Enabled; the 200 ms hold must not overwrite it.
+        # The enable sequence and the fault reset own the target and
+        # controlword while they run; the 200 ms hold must not add writes or
+        # overwrite their state.  The sequence seeds the measured pose itself
+        # before asserting 0x1F.
         if self.__ip_enable_step >= 0:
             return
         if self.__fault_reset_step >= 0:
             return
+        # Write the hold target first so enabling interpolation can never
+        # consume a stale 0x60C1 value.
+        self.__target_measured_positions()
         if not self.__measured_open_can_ready():
             self.request_position()
         # Per-motor gating: one silent drive must not stop the hold from
@@ -804,6 +772,32 @@ class ArmHardwareNode(Node):
             if ticks is not None:
                 self.__open_can.set_target_position_ticks(motor_idx, ticks)
 
+    def __maybe_start_enable(self):
+        """Start the IP enable sequence when all preconditions hold.
+
+        Runs from the enable callback and the control timer.  Keeping it in
+        one place means a failed sequence, a torque cycle, or a fault reset
+        all recover through the same path instead of depending on a new
+        topology edge.
+        """
+        if not self.__enable_requested:
+            return
+        if self.__estop or not self.__torque_enabled:
+            return
+        if self.arm_enabled:
+            return
+        if self.__ip_enable_step >= 0 or self.__fault_reset_step >= 0:
+            return
+        if any(self.__drive_faulted.values()):
+            return
+        if time.monotonic() < self.__enable_retry_at:
+            return
+        if not self.__measured_open_can_ready():
+            self.get_logger().debug(
+                "Waiting for OpenCAN feedback before enabling IP mode")
+            return
+        self.__start_ip_enable()
+
     def __start_ip_enable(self):
         """Begin the paced IP confirmation before enabling interpolation.
 
@@ -821,6 +815,7 @@ class ArmHardwareNode(Node):
             for motor_idx in JOINT_MESSAGE_IDS}
         self.__ip_enable_step = 0
         self.__ip_enable_wait = 0
+        self.__publish_armed_state()
         self.get_logger().info(
             "Arm enable requested; confirming IP mode before enabling")
 
@@ -830,8 +825,9 @@ class ArmHardwareNode(Node):
         Runs from the control timer.  It never writes 0x1F until every drive
         answers 0x6061 with mode 7, so a drive that is still in Profile
         Position cannot read controlword bit 4 as a new set-point and move to
-        its zero target.  On failure it stays on 0x0F and returns to idle; the
-        master republishes the enable level, which retries naturally.
+        its zero target.  Every step returns explicitly; there is no
+        fall-through increment that can double-advance the state machine.
+        On failure it stays on 0x0F and schedules a retry.
         """
         if self.__ip_enable_wait > 0:
             self.__ip_enable_wait -= 1
@@ -841,51 +837,55 @@ class ArmHardwareNode(Node):
             # Operation enabled, interpolation disabled.  The drives stay
             # torqued and can buffer 0x60C1 records without acting on them.
             self.__open_can.set_controlword(0x0F)
-        elif self.__ip_enable_step == 1:
+            self.__ip_enable_step = 1
+            self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
+            return
+        if self.__ip_enable_step == 1:
             for motor_idx in JOINT_MESSAGE_IDS:
                 self.__open_can.set_mode(motor_idx, MOTOR_PROFILE_MODE)
-        elif self.__ip_enable_step == 2:
+            self.__ip_enable_step = 2
+            self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
+            return
+        if self.__ip_enable_step == 2:
             for motor_idx in JOINT_MESSAGE_IDS:
                 self.__open_can.set_interpolation_time(
                     motor_idx,
                     MOTOR_INTERPOLATION_TIME_VALUE,
                     MOTOR_INTERPOLATION_TIME_EXPONENT,
                 )
-        elif self.__ip_enable_step == 3:
+            self.__ip_enable_step = 3
+            self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
+            return
+        if self.__ip_enable_step == 3:
             self.__ip_mode_seen = {
                 motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
             self.__open_can.request_modes()
-            # Also capture status/error during the same wait so a drive that
-            # is already faulted is not enabled.
-            self.__open_can.request_health()
+            # Status is enough to reject an already-faulted drive.  The
+            # error code is diagnostic and the periodic health poll fetches
+            # it, so this keeps the enable-time SDO burst smaller.
+            self.__open_can.request_status()
             self.__ip_enable_step = 4
             self.__ip_enable_wait = IP_MODE_CONFIRM_CYCLES
             return
-        elif self.__ip_enable_step == 4:
+        if self.__ip_enable_step == 4:
             if not self.__ip_mode_confirmed():
                 missing = ", ".join(
                     motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
                     if self.__ip_mode_seen.get(motor_idx)
                     != MOTOR_PROFILE_MODE)
-                self.__ip_enable_step = -1
-                self.get_logger().error(
-                    f"IP mode not confirmed on {missing}; holding with 0x0F "
-                    f"and retrying on the next enable level")
+                self.__ip_enable_failed(
+                    f"IP mode not confirmed on {missing}")
                 return
             faulted = [
                 motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
                 if self.__drive_faulted.get(motor_idx)]
             if faulted:
-                self.__ip_enable_step = -1
-                self.get_logger().error(
-                    f"Drive fault on {', '.join(faulted)}; holding with "
-                    f"0x0F until it is reset")
+                self.__ip_enable_failed(
+                    f"Drive fault on {', '.join(faulted)}")
                 return
             if not self.__measured_open_can_ready():
-                self.__ip_enable_step = -1
-                self.get_logger().warning(
-                    "IP mode confirmed but OpenCAN feedback was lost; "
-                    "holding with 0x0F until the next enable level")
+                self.__ip_enable_failed(
+                    "IP mode confirmed but OpenCAN feedback was lost")
                 return
             # Confirm the interpolation period in its own cycle so the SDO
             # burst stays bounded.
@@ -896,7 +896,7 @@ class ArmHardwareNode(Node):
             self.__ip_enable_step = 5
             self.__ip_enable_wait = IP_MODE_CONFIRM_CYCLES
             return
-        elif self.__ip_enable_step == 5:
+        if self.__ip_enable_step == 5:
             if not self.__ip_interp_confirmed():
                 missing = ", ".join(
                     motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
@@ -915,7 +915,7 @@ class ArmHardwareNode(Node):
             self.__ip_enable_step = 6
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
             return
-        elif self.__ip_enable_step == 6:
+        if self.__ip_enable_step == 6:
             # Second seed, plus the 0x607A guard.  If the mode confirmation
             # was stale or the drive ignored it, PP bit 4 then holds here
             # instead of moving to the power-on zero target.
@@ -924,19 +924,19 @@ class ArmHardwareNode(Node):
             self.__ip_enable_step = 7
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
             return
-        elif self.__ip_enable_step == 7:
+        if self.__ip_enable_step == 7:
             self.__open_can.set_controlword(0x1F)
             self.__ip_enable_step = 8
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
             return
-        elif self.__ip_enable_step == 8:
+        if self.__ip_enable_step == 8:
             self.__ip_status_seen = {
                 motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
             self.__open_can.request_status()
             self.__ip_enable_step = 9
             self.__ip_enable_wait = IP_MODE_CONFIRM_CYCLES
             return
-        elif self.__ip_enable_step == 9:
+        if self.__ip_enable_step == 9:
             missing = [
                 motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
                 if self.__ip_status_seen.get(motor_idx) is None]
@@ -953,14 +953,19 @@ class ArmHardwareNode(Node):
                     f"{', '.join(not_enabled)}")
                 return
             self.__ip_enable_step = -1
+            self.__ip_enable_wait = 0
             self.arm_enabled = True
             self.__hold_ready = True
+            self.__enable_retry_at = 0.0
             self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
+            self.__publish_armed_state()
             self.get_logger().info("Arm enabled in IP mode (0x1F)")
             return
 
-        self.__ip_enable_step += 1
-        self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
+        # Unknown step (for example a corrupted state) is treated as a
+        # failure rather than silently advancing past the safety checks.
+        self.__ip_enable_failed(
+            f"Unknown IP enable step {self.__ip_enable_step}")
 
     def __ip_mode_confirmed(self) -> bool:
         """Return True when every drive reported mode 7 in 0x6061."""
@@ -978,21 +983,24 @@ class ArmHardwareNode(Node):
             for motor_idx in JOINT_MESSAGE_IDS)
 
     def __ip_enable_failed(self, reason: str):
-        """Hold on 0x0F and return to idle after a failed enable."""
+        """Hold on 0x0F and schedule another enable attempt."""
         self.__open_can.set_controlword(0x0F)
         self.__ip_enable_step = -1
+        self.__ip_enable_wait = 0
         self.arm_enabled = False
         self.__hold_ready = False
+        self.__enable_retry_at = time.monotonic() + ENABLE_RETRY_SEC
+        self.__publish_armed_state()
         self.get_logger().error(
-            f"{reason}; holding with 0x0F and retrying on the next enable "
-            f"level")
+            f"{reason}; holding with 0x0F and retrying in "
+            f"{ENABLE_RETRY_SEC:.1f} s")
 
     def __advance_fault_reset(self):
         """Step the explicit CiA 402 fault-reset sequence.
 
         Shutdown -> fault-reset rising edge -> shutdown clears bit 7 -> read
         status.  Torque is intentionally removed by the reset; the caller
-        must have disabled the arm first.
+        must have disabled the arm first.  Every step returns explicitly.
         """
         if self.__fault_reset_wait > 0:
             self.__fault_reset_wait -= 1
@@ -1001,39 +1009,60 @@ class ArmHardwareNode(Node):
         if self.__fault_reset_step == 0:
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.set_controlword_for(motor_idx, 0x0006)
-        elif self.__fault_reset_step == 1:
+            self.__fault_reset_step = 1
+            self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+            return
+        if self.__fault_reset_step == 1:
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.set_controlword_for(motor_idx, 0x0086)
-        elif self.__fault_reset_step == 2:
+            self.__fault_reset_step = 2
+            self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+            return
+        if self.__fault_reset_step == 2:
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.set_controlword_for(motor_idx, 0x0006)
-        elif self.__fault_reset_step == 3:
+            self.__fault_reset_step = 3
+            self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+            return
+        if self.__fault_reset_step == 3:
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.request_status(motor_idx)
             self.__fault_reset_step = 4
             self.__fault_reset_wait = IP_MODE_CONFIRM_CYCLES
             return
-        elif self.__fault_reset_step == 4:
+        if self.__fault_reset_step == 4:
             remaining = [
                 motor_idx.name for motor_idx in self.__fault_reset_joints
                 if self.__drive_faulted[motor_idx]]
             self.__fault_reset_step = -1
+            self.__fault_reset_wait = 0
             self.__fault_reset_joints = []
             if remaining:
                 self.get_logger().error(
                     f"Fault reset incomplete on {', '.join(remaining)}")
             else:
                 self.get_logger().info("OpenCAN drive faults cleared")
+                # The reset leaves the drive in Shutdown, so torque is off.
+                # If the master still commands enable, restore it now
+                # instead of waiting for the next 1 Hz level republish.
+                self.__enable_retry_at = 0.0
+                self.__maybe_start_enable()
             self.__publish_fault_state()
             return
 
-        self.__fault_reset_step += 1
-        self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+        self.__fault_reset_step = -1
+        self.__fault_reset_wait = 0
 
     def __publish_hardware_state(self):
         """Republish the hardware levels consumed by the arm master."""
         self.__publish_torque_state()
+        self.__publish_armed_state()
         self.__publish_fault_state()
+
+    def __publish_armed_state(self):
+        """Report whether the drives are actually enabled and streaming."""
+        self.__hardware_armed_publisher.publish(
+            Bool(data=self.arm_enabled))
 
     def __publish_torque_state(self):
         """Report the torque level for diagnostics."""
@@ -1054,7 +1083,9 @@ class ArmHardwareNode(Node):
         self.arm_enabled = False
         self.__hold_ready = False
         self.__ip_enable_step = -1
+        self.__ip_enable_wait = 0
         self.__forget_targets()
+        self.__publish_armed_state()
 
     def __on_new_CAN_message_received(self, msg: Can):
         """Decode a motor frame and publish the reported angle."""
@@ -1085,54 +1116,55 @@ class ArmHardwareNode(Node):
                     f"{motor_idx.name} SDO abort 0x{code:08X} for object "
                     f"0x{index:04X}:{subindex:02X}")
                 return
-            if self.__handle_drive_health(motor_idx, can_message):
-                return
-            if self.__handle_profile_diagnostic(motor_idx, can_message):
-                return
+            # Position and torque make up almost all incoming traffic, so
+            # check them first.  Each decoder rejects frames whose object
+            # index does not match, so the order is a pure fast path.
             position = self.__open_can.decode_position(
                 motor_idx, can_message)
             if position is not None:
                 ticks, angle = position
+                if not math.isfinite(angle):
+                    self.get_logger().warning(
+                        f"Ignoring non-finite feedback for {motor_idx.name}")
+                    return
                 self.__motors_actual_ticks[motor_idx] = ticks
                 self.__motors_feedback_at[motor_idx] = time.monotonic()
-            else:
-                angle = None
-            if angle is None:
-                # Not a position response.  Try the velocity object (0x606C)
-                # from the diagnostic poll, then the co-bot torque/current
-                # objects (0x6077 / 0x6078).  Each decoder rejects frames
-                # whose object index does not match.
-                velocity = self.__open_can.decode_velocity(
-                    motor_idx, can_message)
-                if velocity is not None:
-                    self.__velocity_publishers[motor_idx].publish(
-                        Float32(data=velocity))
-                    return
-                torque = self.__open_can.decode_torque(can_message)
-                if torque is not None:
-                    self.__motors_torque[motor_idx] = float(torque)
-                    self.__torque_publishers[motor_idx].publish(
-                        Float32(data=float(torque)))
-                    return
-                current = self.__open_can.decode_current(can_message)
-                if current is not None:
-                    self.__motors_current[motor_idx] = float(current)
-                    self.__current_publishers[motor_idx].publish(
-                        Float32(data=float(current)))
+                self.__publish_measured_angle(motor_idx, angle)
                 return
-        else:
-            angle = self.__decode_standard_angle(can_message)
+            torque = self.__open_can.decode_torque(can_message)
+            if torque is not None:
+                self.__motors_torque[motor_idx] = float(torque)
+                self.__torque_publishers[motor_idx].publish(
+                    Float32(data=float(torque)))
+                return
+            if self.__handle_drive_health(motor_idx, can_message):
+                return
+            if self.__handle_profile_diagnostic(motor_idx, can_message):
+                return
+            velocity = self.__open_can.decode_velocity(
+                motor_idx, can_message)
+            if velocity is not None:
+                self.__velocity_publishers[motor_idx].publish(
+                    Float32(data=velocity))
+                return
+            current = self.__open_can.decode_current(can_message)
+            if current is not None:
+                self.__motors_current[motor_idx] = float(current)
+                self.__current_publishers[motor_idx].publish(
+                    Float32(data=float(current)))
+            return
+
+        angle = self.__decode_standard_angle(can_message)
         if angle is None:
             return
         if not math.isfinite(angle):
             self.get_logger().warning(
                 f"Ignoring non-finite feedback for {motor_idx.name}")
             return
+        self.__publish_measured_angle(motor_idx, angle)
 
-        # Publish every received sample, even when the angle is unchanged,
-        # so consumers can use the topic age as a feedback-liveness signal;
-        # a joint stalled against a stop still answers every request with
-        # the same angle.
+    def __publish_measured_angle(self, motor_idx, angle: float):
+        """Publish every real sample so topic age is a liveness signal."""
         self.__motors_actual_angles[motor_idx] = angle
         self.__angle_publishers[motor_idx].publish(Float32(data=angle))
         self.get_logger().debug(
@@ -1258,9 +1290,10 @@ class ArmHardwareNode(Node):
         """Ask the OpenCAN motors for their current positions.
 
         This runs even while the arm is disabled so measured angles stay
-        available to the controller.  Velocity is a slow diagnostic poll:
-        one of the shoulder/elbow velocity objects is requested on the same
-        cadence as the late-subscriber feedback refresh.
+        available to the controller.  Position and torque are the control
+        signals and run every cycle.  Current, velocity, and health are
+        slower diagnostic polls, staggered so they do not all request a
+        burst on the same tick.
         """
         self.__open_can.request_positions()
         # Torque is the co-bot control signal, so poll every cycle.
@@ -1288,8 +1321,11 @@ class ArmHardwareNode(Node):
 
         if self.__ip_enable_step >= 0:
             self.__advance_ip_enable()
+            # A failed step may have completed the sequence; do not start a
+            # new attempt in the same control tick.
         if self.__fault_reset_step >= 0:
             self.__advance_fault_reset()
+        self.__maybe_start_enable()
         self.__stream_opencan_targets()
 
     def destroy_node(self):
@@ -1301,6 +1337,8 @@ class ArmHardwareNode(Node):
         """
         try:
             self.arm_enabled = False
+            self.__ip_enable_step = -1
+            self.__fault_reset_step = -1
             self.__refresh_hold()
         except Exception:
             pass
@@ -1315,7 +1353,11 @@ class ArmHardwareNode(Node):
 
 def main():
     """Create and run the arm hardware node."""
-    rclpy.init(signal_handler_options=SignalHandlerOptions.ALL)
+    # Keep the rclpy context alive through the SIGINT path so destroy_node()
+    # can still publish the final measured-pose hold.  SignalHandlerOptions.ALL
+    # tears the context down before destroy_node runs, making that publish a
+    # no-op.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     motors = None
     try:
         motors = ArmHardwareNode()

@@ -31,8 +31,6 @@ about the wrist or gripper, which are driven directly by
 from enum import IntEnum
 import math
 
-from numpy import int32
-
 from helpers.arm_constants import (
     ArmJoint,
     ARM_MOTOR_PARAMS,
@@ -138,10 +136,6 @@ class OPEN_CAN:
         READ_3 = int(0x47)
         READ_4 = int(0x43)
         ABORT = int(0x80)
-
-    # OpenCAN position targets are single-turn values.  Anything at or past
-    # one full revolution is rejected before it becomes a tick count.
-    MAX_TARGET_ANGLE_RAD = 2.0 * math.pi
 
     # CiA 402 object dictionary indices.  OPCODE_LSB / OPCODE_MSB in the
     # frame are simply the little-endian bytes of the selected index.
@@ -266,7 +260,7 @@ class OpenCanHandler:
     def _send_command(
         self,
         message_id: CAN_MESSAGE_IDS,
-        value: int32 | int,
+        value: int,
         message_type: OPEN_CAN.ID,
         object_index: int | None = None,
         subindex: int = 0,
@@ -350,29 +344,39 @@ class OpenCanHandler:
     def _send_position_target(
         self, motor_idx: ArmJoint, angle: float,
         message_type: OPEN_CAN.ID, subindex: int = 0,
+        enforce_limits: bool = True,
     ) -> None:
         """Validate and write a position target to one CiA 402 object.
 
-        Rejects non-finite angles and any target at or beyond one full
-        revolution (|angle| >= 360 deg); OpenCAN positions are single-turn
-        values, so a larger command would wrap or overflow unexpectedly.
+        Rejects non-finite angles and, for normal motion targets, any tick
+        outside the motor's calibrated tick window.  The window is the same
+        envelope the hardware node applies via ``hardware_angle_limits``;
+        using ticks here keeps multi-turn and past-180-degree positions
+        consistent instead of imposing an unrelated +/-360-degree bound.
+        Measured-pose guards and holds pass ``enforce_limits=False`` because
+        they must reproduce whatever position the drive actually reported.
         """
         if not math.isfinite(angle):
             self._node.get_logger().error(
                 f"Refusing non-finite target angle for {motor_idx}")
             return
-        if abs(angle) >= OPEN_CAN.MAX_TARGET_ANGLE_RAD:
-            self._node.get_logger().error(
-                f"Refusing target {math.degrees(angle):.1f} deg for "
-                f"{motor_idx}: OpenCAN targets must stay within "
-                f"+/-360 deg")
-            return
+        ticks = self._radians_to_ticks(motor_idx, angle)
+        if enforce_limits:
+            params = ARM_MOTOR_PARAMS[motor_idx]
+            lower, upper = sorted(
+                (params.tick_lower_limit, params.tick_upper_limit))
+            if ticks < lower or ticks > upper:
+                self._node.get_logger().error(
+                    f"Refusing target {math.degrees(angle):.1f} deg "
+                    f"({ticks} ticks) for {motor_idx}: outside the "
+                    f"calibrated window [{lower:.0f}, {upper:.0f}] ticks")
+                return
         message_id = self._get_message_id(motor_idx)
         if message_id is None:
             return
         self._send_command(
             message_id,
-            self._radians_to_ticks(motor_idx, angle),
+            ticks,
             message_type,
             subindex=subindex,
         )
@@ -404,7 +408,8 @@ class OpenCanHandler:
         0x60C1.
         """
         self._send_position_target(
-            motor_idx, angle, OPEN_CAN.ID.SET_POSITION)
+            motor_idx, angle, OPEN_CAN.ID.SET_POSITION,
+            enforce_limits=False)
 
     def _send_position_ticks(
         self, motor_idx: ArmJoint, ticks: int,
@@ -442,9 +447,12 @@ class OpenCanHandler:
         This is the arm-side E-stop/disable hold.  It writes the target
         position directly instead of going through the safety limits node,
         because a hold must still reach the drive when the node has stopped
-        accepting new motion targets.
+        accepting new motion targets.  The measured angle may be outside the
+        normal target window, so the calibrated tick check is skipped.
         """
-        self.send_angle(motor_idx, angle)
+        self._send_position_target(
+            motor_idx, angle, OPEN_CAN.ID.SET_INTERPOLATED_POSITION,
+            subindex=1, enforce_limits=False)
 
     def set_profile_velocity(
         self, motor_idx: ArmJoint, velocity: int
@@ -460,7 +468,7 @@ class OpenCanHandler:
             return
         self._send_command(
             message_id,
-            int32(velocity),
+            int(velocity),
             OPEN_CAN.ID.SET_MAX_SPEED,
         )
 
@@ -476,7 +484,7 @@ class OpenCanHandler:
             return
         self._send_command(
             message_id,
-            int32(velocity),
+            int(velocity),
             OPEN_CAN.ID.SET_VELOCITY,
         )
 
@@ -490,7 +498,7 @@ class OpenCanHandler:
         message_id = self._get_message_id(motor_idx)
         if message_id is None:
             return
-        self._send_command(message_id, int32(mode), OPEN_CAN.ID.SET_MODE)
+        self._send_command(message_id, int(mode), OPEN_CAN.ID.SET_MODE)
 
     def set_interpolation_time(
             self, motor_idx: ArmJoint, value: int, exponent: int) -> None:
@@ -522,7 +530,7 @@ class OpenCanHandler:
         if message_id is None:
             return
         self._send_command(
-            message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_ACCEL)
+            message_id, int(ticks_per_s2), OPEN_CAN.ID.SET_ACCEL)
 
     def set_profile_deceleration(
             self, motor_idx: ArmJoint, ticks_per_s2: int) -> None:
@@ -535,7 +543,7 @@ class OpenCanHandler:
         if message_id is None:
             return
         self._send_command(
-            message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_DECEL)
+            message_id, int(ticks_per_s2), OPEN_CAN.ID.SET_DECEL)
 
     def set_max_acceleration(
             self, motor_idx: ArmJoint, ticks_per_s2: int) -> None:
@@ -549,7 +557,7 @@ class OpenCanHandler:
         if message_id is None:
             return
         self._send_command(
-            message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_MAX_ACCEL)
+            message_id, int(ticks_per_s2), OPEN_CAN.ID.SET_MAX_ACCEL)
 
     def set_max_deceleration(
             self, motor_idx: ArmJoint, ticks_per_s2: int) -> None:
@@ -563,7 +571,7 @@ class OpenCanHandler:
         if message_id is None:
             return
         self._send_command(
-            message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_MAX_DECEL)
+            message_id, int(ticks_per_s2), OPEN_CAN.ID.SET_MAX_DECEL)
 
     def apply_ip_mode(self, motor_idx: ArmJoint) -> None:
         """Write IP mode and the interpolation period to one drive.
@@ -593,6 +601,20 @@ class OpenCanHandler:
         for motor_idx in JOINT_MESSAGE_IDS:
             self.apply_ip_mode(motor_idx)
 
+    def _set_enabled(
+        self, enabled: bool, motor_idx: ArmJoint | None = None
+    ) -> None:
+        """Write the enable controlword to one motor or all of them."""
+        value = 1 if enabled else 0
+        if motor_idx is not None:
+            message_id = self._get_message_id(motor_idx)
+            if message_id is None:
+                return
+            self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
+            return
+        for message_id in JOINT_MESSAGE_IDS.values():
+            self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
+
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.
 
@@ -605,36 +627,35 @@ class OpenCanHandler:
         This does not run the full CiA 402 shutdown/switch-on sequence; a
         drive that is faulted must be fault-reset separately.
         """
-        value = int32(1) if enabled else int32(0)
-        for message_id in JOINT_MESSAGE_IDS.values():
-            self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
+        self._set_enabled(enabled)
 
     def set_enabled_for(self, motor_idx: ArmJoint, enabled: bool) -> None:
         """Enable or disable one OpenCAN motor."""
-        message_id = self._get_message_id(motor_idx)
-        if message_id is None:
-            return
-        value = int32(1) if enabled else int32(0)
-        self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
+        self._set_enabled(enabled, motor_idx)
 
-    def set_controlword(self, value: int) -> None:
-        """Write a raw CiA 402 controlword value to every OpenCAN motor.
+    def set_controlword(
+        self, value: int, motor_idx: ArmJoint | None = None
+    ) -> None:
+        """Write a raw CiA 402 controlword value to one motor or all.
 
         Used by the hold path for 0x0F (operation enabled, interpolation
         disabled) before IP mode is configured.  The normal hold/enable path
         uses :meth:`set_enabled`, which writes 0x1F.
         """
+        if motor_idx is not None:
+            message_id = self._get_message_id(motor_idx)
+            if message_id is None:
+                return
+            self._send_command(
+                message_id, int(value), OPEN_CAN.ID.SET_CONTROLWORD)
+            return
         for message_id in JOINT_MESSAGE_IDS.values():
             self._send_command(
-                message_id, int32(value), OPEN_CAN.ID.SET_CONTROLWORD)
+                message_id, int(value), OPEN_CAN.ID.SET_CONTROLWORD)
 
     def set_controlword_for(self, motor_idx: ArmJoint, value: int) -> None:
         """Write a raw CiA 402 controlword value to one OpenCAN motor."""
-        message_id = self._get_message_id(motor_idx)
-        if message_id is None:
-            return
-        self._send_command(
-            message_id, int32(value), OPEN_CAN.ID.SET_CONTROLWORD)
+        self.set_controlword(value, motor_idx)
 
     # ------------------------------------------------------------------
     # Public API: read requests
@@ -655,7 +676,7 @@ class OpenCanHandler:
         message_id = self._get_message_id(motor_idx)
         if message_id is None:
             return False
-        return self._send_command(message_id, int32(0), signal)
+        return self._send_command(message_id, 0, signal)
 
     def request_all(self, signal: OPEN_CAN.ID) -> None:
         """Request one read signal from every OpenCAN motor."""
@@ -766,23 +787,18 @@ class OpenCanHandler:
         self._request_signal(OPEN_CAN.ID.READ_MODES, motor_idx)
 
     def request_profile_diagnostics(self) -> None:
-        """Request the mode and interpolation values used to verify IP.
+        """Request the mode and supported-mode read-back after enabling.
 
         Requesting these once per enable edge gives the hardware node a
-        read-back that shows whether the drive accepted IP mode, advertises
-        it in 0x6502, and stored the 0x60C2 period.  Statusword/error health
-        is polled separately by :meth:`request_health`.
+        read-back that shows whether the drive accepted IP mode and
+        advertises it in 0x6502.  The 0x60C2 period was already confirmed by
+        the enable sequence, so it is not re-read here; that keeps the
+        one-shot diagnostic burst small.
         """
         for motor_idx in JOINT_MESSAGE_IDS:
             self.request_modes(motor_idx)
             self.request_object(
                 motor_idx, _ObjectIndex.SUPPORTED_DRIVE_MODES)
-            self.request_object(
-                motor_idx, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
-                subindex=1)
-            self.request_object(
-                motor_idx, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
-                subindex=2)
 
     def request_object(
         self, motor_idx: ArmJoint, object_index: int, subindex: int = 0
@@ -797,7 +813,7 @@ class OpenCanHandler:
             return False
         return self._send_command(
             message_id,
-            int32(0),
+            0,
             OPEN_CAN.ID.READ_POSITION,
             object_index=object_index,
             subindex=subindex,

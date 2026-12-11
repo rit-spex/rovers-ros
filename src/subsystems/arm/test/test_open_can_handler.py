@@ -387,21 +387,36 @@ def test_non_finite_angle_is_rejected():
     assert node.logger.messages
 
 
-def test_send_angle_rejects_a_full_turn():
+def test_send_angle_rejects_a_target_outside_the_tick_window():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.send_angle(ArmJoint.BASE, math.tau)
+    handler.send_angle(ArmJoint.BASE, 2.0)  # above the base tick window
     assert node.sent is None
-    assert any("360" in text for text in node.logger.messages)
+    assert any("calibrated window" in text for text in node.logger.messages)
 
-    handler.send_angle(ArmJoint.BASE, -math.tau - 0.1)
+    handler.send_angle(ArmJoint.BASE, -math.tau)
     assert node.sent is None
 
 
-def test_send_angle_allows_just_inside_a_full_turn():
+def test_send_angle_allows_a_target_inside_the_tick_window():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.send_angle(ArmJoint.BASE, math.tau - 0.01)
+    handler.send_angle(ArmJoint.BASE, 1.5)
+    assert node.sent is not None
+
+
+def test_measured_pose_guard_is_not_limited_by_the_target_window():
+    """0x607A must reproduce a past-180-degree measured pose."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_target_position(ArmJoint.BASE, 2.0)
+    assert node.sent is not None
+
+
+def test_raw_tick_hold_is_not_limited_by_the_target_window():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.hold_ticks(ArmJoint.BASE, 10**7)
     assert node.sent is not None
 
 

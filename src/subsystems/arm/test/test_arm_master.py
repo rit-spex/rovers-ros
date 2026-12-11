@@ -79,6 +79,7 @@ def _make_node(ready=True):
     node = object.__new__(ArmMasterNode)
     node._ArmMasterNode__estop = False
     node._ArmMasterNode__arm_enabled = True
+    node._ArmMasterNode__hardware_armed = True
     node._ArmMasterNode__torque_enabled = True
     node._ArmMasterNode__drive_faulted = False
     node._ArmMasterNode__control_source = ArmControlSource.TELEOP
@@ -325,6 +326,25 @@ def test_master_drops_ready_while_the_arm_is_disabled():
     node._ArmMasterNode__update()
 
     assert node._ArmMasterNode__ready_publisher.values[-1] is False
+
+
+def test_master_drops_ready_while_hardware_is_not_armed():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__hardware_armed = False
+
+    node._ArmMasterNode__update()
+
+    assert node._ArmMasterNode__ready_publisher.values[-1] is False
+
+
+def test_master_tracks_the_hardware_armed_level():
+    node = _make_node(ready=True)
+
+    node._ArmMasterNode__on_hardware_armed_received(Bool(data=False))
+    assert node._ArmMasterNode__hardware_armed is False
+
+    node._ArmMasterNode__on_hardware_armed_received(Bool(data=True))
+    assert node._ArmMasterNode__hardware_armed is True
 
 
 def test_master_drops_ready_while_torque_is_disabled():

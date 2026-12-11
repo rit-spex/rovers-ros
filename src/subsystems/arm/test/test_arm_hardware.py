@@ -55,6 +55,8 @@ class _Dummy:
         self.logger = _Logger()
         self._ArmHardwareNode__estop = False
         self._ArmHardwareNode__enable_ignored_logged = False
+        self._ArmHardwareNode__enable_requested = True
+        self._ArmHardwareNode__enable_retry_at = 0.0
         self._ArmHardwareNode__hold_ready = True
         self._ArmHardwareNode__profile_diag_countdown = -1
         self._ArmHardwareNode__ip_enable_step = -1
@@ -72,6 +74,7 @@ class _Dummy:
         self._ArmHardwareNode__fault_reset_joints = []
         self._ArmHardwareNode__torque_enabled = True
         self._ArmHardwareNode__torque_state_publisher = _Publisher()
+        self._ArmHardwareNode__hardware_armed_publisher = _Publisher()
         self._ArmHardwareNode__open_can = self
         self._ArmHardwareNode__motors_target_angles = [
             float("nan")] * len(ArmJoint)
@@ -107,6 +110,13 @@ class _Dummy:
 
     def _ArmHardwareNode__start_ip_enable(self):
         ArmHardwareNode._ArmHardwareNode__start_ip_enable(self)
+
+    def _ArmHardwareNode__maybe_start_enable(self):
+        ArmHardwareNode._ArmHardwareNode__maybe_start_enable(self)
+
+    def _ArmHardwareNode__publish_armed_state(self):
+        self._ArmHardwareNode__hardware_armed_publisher.publish(
+            Bool(data=self.arm_enabled))
 
     def _ArmHardwareNode__preload_pp_targets(self):
         for motor_idx in JOINT_MESSAGE_IDS:
@@ -314,7 +324,7 @@ def test_refresh_hold_does_not_enable_drives_when_torque_is_off():
 
     ArmHardwareNode._ArmHardwareNode__refresh_hold(dummy)
 
-    assert dummy.held
+    assert not dummy.held
     assert dummy.open_can_calls == []
 
 
@@ -364,7 +374,7 @@ def test_torque_level_is_followed_without_latching():
     assert dummy._ArmHardwareNode__torque_enabled is True
     assert dummy.arm_enabled is False
     assert dummy.open_can_calls == [False]
-    assert ("request_position",) in dummy.calls
+    assert dummy._ArmHardwareNode__ip_enable_step == -1
     assert dummy._ArmHardwareNode__torque_state_publisher.values == [
         False, True]
 
@@ -544,8 +554,7 @@ def test_enable_refuses_0x1f_when_a_drive_is_faulted():
 
     assert dummy.arm_enabled is False
     assert ("controlword", 0x1F) not in dummy.calls
-    assert any(
-        "Drive fault on" in message for message in dummy.logger.messages)
+    assert dummy._ArmHardwareNode__ip_enable_step == -1
 
 
 def test_enable_falls_back_when_operation_enabled_is_not_confirmed():
@@ -622,6 +631,62 @@ def test_stream_opencan_targets_is_silent_when_disabled():
     assert not any(call[0] == "send_angle" for call in dummy.calls)
 
 
+def test_stream_opencan_targets_holds_measured_ticks_without_a_target():
+    """An unset target must not starve the interpolation buffer."""
+    dummy = _Dummy()
+    dummy.arm_enabled = True
+    dummy._ArmHardwareNode__hold_ready = True
+    for motor_idx in JOINT_MESSAGE_IDS:
+        dummy._ArmHardwareNode__motors_actual_angles[motor_idx] = 0.0
+        dummy._ArmHardwareNode__motors_actual_ticks[motor_idx] = 1234
+
+    ArmHardwareNode._ArmHardwareNode__stream_opencan_targets(dummy)
+
+    for motor_idx in JOINT_MESSAGE_IDS:
+        assert ("hold_ticks", motor_idx, 1234) in dummy.calls
+
+
+def test_stream_opencan_targets_skips_stale_feedback():
+    """A stale tick must never be substituted into 0x60C1."""
+    dummy = _Dummy()
+    dummy.arm_enabled = True
+    dummy._ArmHardwareNode__hold_ready = True
+    for motor_idx in JOINT_MESSAGE_IDS:
+        dummy._ArmHardwareNode__motors_actual_angles[motor_idx] = 0.0
+        dummy._ArmHardwareNode__motors_actual_ticks[motor_idx] = 1234
+        dummy._ArmHardwareNode__motors_feedback_at[motor_idx] = (
+            time.monotonic() - 10.0)
+
+    ArmHardwareNode._ArmHardwareNode__stream_opencan_targets(dummy)
+
+    assert not any(call[0] == "hold_ticks" for call in dummy.calls)
+
+
+def test_refresh_hold_does_not_write_during_the_enable_sequence():
+    dummy = _Dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__ip_enable_step = 0
+
+    ArmHardwareNode._ArmHardwareNode__refresh_hold(dummy)
+
+    assert not dummy.held
+    assert not any(call[0] == "controlword_for" for call in dummy.calls)
+
+
+def test_enable_retry_waits_for_the_backoff_then_starts():
+    dummy = _Dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__motors_actual_angles = [0.0] * len(ArmJoint)
+    dummy._ArmHardwareNode__enable_retry_at = time.monotonic() + 10.0
+
+    ArmHardwareNode._ArmHardwareNode__maybe_start_enable(dummy)
+    assert dummy._ArmHardwareNode__ip_enable_step == -1
+
+    dummy._ArmHardwareNode__enable_retry_at = 0.0
+    ArmHardwareNode._ArmHardwareNode__maybe_start_enable(dummy)
+    assert dummy._ArmHardwareNode__ip_enable_step == 0
+
+
 def _run_fault_reset(dummy):
     for _ in range(100):
         if dummy._ArmHardwareNode__fault_reset_step < 0:
@@ -649,6 +714,53 @@ def test_fault_reset_writes_the_standard_controlwords():
     assert dummy._ArmHardwareNode__fault_reset_step == -1
     assert any(
         "faults cleared" in message for message in dummy.logger.messages)
+
+
+def test_fault_reset_rearms_when_enable_is_still_requested():
+    """The reset leaves Shutdown; a still-enabled master must get torque back."""
+    dummy = _Dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__enable_requested = True
+    dummy._ArmHardwareNode__motors_actual_angles = [0.0] * len(ArmJoint)
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+
+    ArmHardwareNode._ArmHardwareNode__fault_reset_callback(
+        dummy, Bool(data=True))
+    _run_fault_reset(dummy)
+
+    assert dummy._ArmHardwareNode__ip_enable_step == 0
+    assert dummy._ArmHardwareNode__enable_retry_at == 0.0
+
+
+def test_fault_reset_does_not_rearm_after_a_disable():
+    dummy = _Dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__enable_requested = False
+    dummy._ArmHardwareNode__motors_actual_angles = [0.0] * len(ArmJoint)
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+
+    ArmHardwareNode._ArmHardwareNode__fault_reset_callback(
+        dummy, Bool(data=True))
+    _run_fault_reset(dummy)
+
+    assert dummy._ArmHardwareNode__ip_enable_step == -1
+
+
+def test_hardware_armed_state_tracks_the_enable_sequence():
+    dummy = _Dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__motors_actual_angles = [0.0] * len(ArmJoint)
+
+    dummy._ArmHardwareNode__publish_armed_state()
+    assert dummy._ArmHardwareNode__hardware_armed_publisher.values == [False]
+
+    ArmHardwareNode._ArmHardwareNode__maybe_start_enable(dummy)
+    _run_ip_enable(dummy)
+    assert dummy._ArmHardwareNode__hardware_armed_publisher.values[-1] is True
+
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__publish_armed_state()
+    assert dummy._ArmHardwareNode__hardware_armed_publisher.values[-1] is False
 
 
 def test_fault_reset_callback_refuses_while_enabled():
@@ -809,7 +921,10 @@ def test_enable_waits_for_feedback_before_configuring_ip():
 
     assert dummy.arm_enabled is False
     assert dummy._ArmHardwareNode__ip_enable_step == -1
-    assert ("request_position",) in dummy.calls
+    assert ("controlword", 0x1F) not in dummy.calls
+    assert any(
+        "Waiting for OpenCAN feedback" in message
+        for message in dummy.logger.messages)
     assert not any(call[0] == "mode" for call in dummy.calls)
     assert not any(call[0] == "controlword" for call in dummy.calls)
 

@@ -377,6 +377,11 @@ FEEDBACK_TIMEOUT_SEC = 0.25
 # Republish the hardware torque level so a late-starting master still sees it.
 TORQUE_STATE_REFRESH_SEC = 1.0
 
+# Backoff before retrying a failed enabled sequence.  The global master also
+# republishes the enable level every second, so this mainly shortens recovery
+# after a transient SDO loss and lets a successful fault reset re-arm at once.
+ENABLE_RETRY_SEC = 0.5
+
 # ---------------------------------------------------------------------------
 # Co-bot compliant guidance
 # ---------------------------------------------------------------------------
@@ -673,6 +678,12 @@ ARM_TORQUE_ENABLED_TOPIC = "/ARM/HARDWARE/TORQUE_ENABLED"
 ARM_ACTION_TORQUE_REQUEST_TOPIC = "/ARM/ACTION/TORQUE_REQUEST"
 # Hardware-reported torque level.  arm_master_node consumes it for readiness.
 ARM_TORQUE_STATE_TOPIC = "/ARM/STATE/TORQUE_ENABLED"
+
+# Hardware-reported armed state.  Unlike ARM_ENABLED_TOPIC (the commanded
+# enable level), this is true only after the hardware has confirmed IP mode
+# and Operation Enabled and is actually streaming targets.  arm_master_node
+# consumes it so /ARM/READY cannot be true during the enable sequence.
+ARM_HARDWARE_ARMED_TOPIC = "/ARM/STATE/HARDWARE_ARMED"
 
 # Hardware-reported drive fault / not-operation-enabled state.
 # std_msgs/UInt8MultiArray of joint indices in ARM_JOINT_NAMES order;
