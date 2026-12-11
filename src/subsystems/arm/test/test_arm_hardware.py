@@ -45,6 +45,10 @@ class _Dummy:
         self.logger = _Logger()
         self._ArmHardwareNode__estop = False
         self._ArmHardwareNode__enable_ignored_logged = False
+        self._ArmHardwareNode__enable_pending = False
+        self._ArmHardwareNode__enable_failed = False
+        self._ArmHardwareNode__ip_config_step = -1
+        self._ArmHardwareNode__ip_enable_step = -1
         self._ArmHardwareNode__torque_enabled = True
         self._ArmHardwareNode__torque_state_publisher = _Publisher()
         self._ArmHardwareNode__open_can = self

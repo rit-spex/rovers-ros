@@ -370,6 +370,30 @@ def test_set_max_acceleration_writes_ticks_to_0x60C5():
     assert message.signals["OPCODE_MSB"].value == 0x60
 
 
+def test_set_controlword_writes_a_raw_value_to_0x6040():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_controlword(0x1F)
+
+    assert len(node.published) == len(JOINT_MESSAGE_IDS)
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x40
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message)[:2] == [0x1F, 0x00]
+
+
+def test_decode_abort_reports_object_subindex_and_code():
+    handler = OpenCanHandler(_Node())
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.ABORT, 0x6060, 0x06020000, 4)
+    assert handler.decode_abort(message) == (0x6060, 0, 0x06020000)
+
+    reply = _reply(OPEN_CAN.MESSAGE_TYPE.READ_1, 0x6061, 7, 1)
+    assert handler.decode_abort(reply) is None
+
+
 def test_set_interpolation_time_writes_both_subindices():
     node = _Node()
     handler = OpenCanHandler(node)

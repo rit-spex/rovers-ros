@@ -14,7 +14,9 @@ from helpers.arm_constants import (
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
-    MOTOR_CURRENT_TOPICS, MOTOR_PROFILE_MODE, PRIMARY_ARM_JOINTS,
+    JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS,
+    MOTOR_INTERPOLATION_TIME_EXPONENT, MOTOR_INTERPOLATION_TIME_VALUE,
+    MOTOR_PROFILE_MODE, PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC,
     TORQUE_TOPICS, hardware_angle_limits,
@@ -55,11 +57,14 @@ HOLD_REFRESH_SEC = 0.2
 # current is diagnostic and can run at a much lower rate to save CAN traffic.
 CURRENT_POLL_CYCLES = 10
 
-# Give the enable-time configuration writes a few cycles to reach the drive
-# before reading back the mode and interpolation period.  If the drive did
-# not enter IP mode, re-send the mode/interpolation writes and check again.
-PROFILE_DIAG_DELAY_CYCLES = 3
-PROFILE_MODE_RETRIES = 3
+# Number of control cycles to leave between configuration writes so the
+# drive's SDO server can process each one.  The mode read-back is given a
+# few cycles to arrive before it is evaluated.
+IP_CONFIG_STEP_CYCLES = 2
+IP_MODE_RESPONSE_CYCLES = 4
+# How many times to re-run the IP configuration when 0x6061 does not report
+# mode 7.  After this many attempts the arm stays disabled.
+IP_CONFIG_RETRIES = 3
 
 
 class ArmHardwareNode(Node):
@@ -88,8 +93,18 @@ class ArmHardwareNode(Node):
         self.__velocity_toggle = False
         self.__feedback_refresh_counter = 0
         self.__current_poll_counter = 0
-        self.__profile_diag_countdown = -1
-        self.__profile_mode_retries = 0
+        # IP configuration/enable handshake.  The arm stays disabled until
+        # every drive reports mode 7 in 0x6061 and the CiA 402 enable
+        # sequence has been written.
+        self.__enable_pending = False
+        self.__enable_failed = False
+        self.__ip_config_step = -1
+        self.__ip_config_wait = 0
+        self.__ip_config_retries = 0
+        self.__ip_mode_seen = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self.__ip_enable_step = -1
+        self.__ip_enable_wait = 0
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
         self.__motors_torque = {
@@ -484,6 +499,10 @@ class ArmHardwareNode(Node):
         if self.__estop:
             return
         self.__estop = True
+        self.__enable_pending = False
+        self.__enable_failed = False
+        self.__ip_config_step = -1
+        self.__ip_enable_step = -1
         self.get_logger().info("E-STOP latched: holding measured arm pose")
 
         # Lock the current pose instead of removing torque.  Send each
@@ -506,6 +525,10 @@ class ArmHardwareNode(Node):
             return
 
         if not msg.data:
+            self.__enable_pending = False
+            self.__enable_failed = False
+            self.__ip_config_step = -1
+            self.__ip_enable_step = -1
             if not self.arm_enabled:
                 return
             # A disable (for example the arm Teensy heartbeat timing out)
@@ -520,23 +543,31 @@ class ArmHardwareNode(Node):
                 "(OpenCAN torque retained)")
             return
 
-        # The master republishes this level while the arm is enabled.  Re-send
-        # the enable/speed frames each time so a frame dropped during an
-        # E-STOP cannot leave the motors latched off.
-        if not self.arm_enabled:
-            self.arm_enabled = True
-            # Pull a fresh position sample before the first post-enable
-            # command: while disabled the measured angles can be stale, and
-            # the controller must not start from old feedback.
-            self.request_position()
-            # Write mode, interpolation period, and limits once per enable
-            # edge, before the controlword goes out.  The drive then
-            # interpolates between the streamed target positions.
-            self.__open_can.configure_profiles()
-            self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
-            self.__profile_mode_retries = 0
-            self.get_logger().info("Arm enabled")
-        self.__open_can.set_enabled(self.__torque_enabled)
+        if self.__enable_failed:
+            return
+        if self.__enable_pending:
+            # The configuration handshake owns the enable path until it
+            # confirms IP mode and writes the CiA 402 enable sequence.
+            return
+        if self.arm_enabled:
+            # The master republishes this level while the arm is enabled.
+            # Re-assert the enable controlword so a dropped frame cannot
+            # leave the motors latched off.
+            self.__open_can.set_enabled(self.__torque_enabled)
+            return
+
+        # Pull a fresh position sample before configuration so the first
+        # post-enable command never starts from stale feedback.
+        self.request_position()
+        self.__enable_pending = True
+        self.__ip_config_step = 0
+        self.__ip_config_wait = IP_CONFIG_STEP_CYCLES
+        self.__ip_config_retries = 0
+        self.__ip_mode_seen = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self.__ip_enable_step = -1
+        self.get_logger().info(
+            "Arm enable requested; configuring IP mode before energizing")
 
     def __on_torque_enabled_received(self, msg: Bool):
         """Follow the master's OpenCAN torque level.
@@ -561,6 +592,9 @@ class ArmHardwareNode(Node):
                 self.__open_can.set_enabled(True)
         else:
             self.get_logger().info("Torque disabled")
+            self.__enable_pending = False
+            self.__ip_config_step = -1
+            self.__ip_enable_step = -1
             self.__forget_targets()
             self.__open_can.set_enabled(False)
         self.__publish_torque_state()
@@ -573,6 +607,8 @@ class ArmHardwareNode(Node):
         its controlword after a quiet period.  Torque-off is left alone: the
         arm is intentionally limp in that state.
         """
+        if self.__enable_pending or self.__enable_failed:
+            return
         if self.arm_enabled and not self.__estop:
             return
         if self.__torque_enabled:
@@ -635,6 +671,13 @@ class ArmHardwareNode(Node):
 
         # decode with the backend that owns the motor
         if self.__open_can.handles(motor_idx):
+            abort = self.__open_can.decode_abort(can_message)
+            if abort is not None:
+                index, subindex, code = abort
+                self.get_logger().error(
+                    f"{motor_idx.name} SDO abort 0x{code:08X} for object "
+                    f"0x{index:04X}:{subindex:02X}")
+                return
             if self.__handle_profile_diagnostic(motor_idx, can_message):
                 return
             angle = self.__open_can.decode_angle(motor_idx, can_message)
@@ -683,21 +726,14 @@ class ArmHardwareNode(Node):
         """Log one enable-time mode/interpolation read-back, if it matches."""
         mode = self.__open_can.decode_modes(can_message)
         if mode is not None:
+            self.__ip_mode_seen[motor_idx] = mode
             if mode == MOTOR_PROFILE_MODE:
                 self.get_logger().info(
                     f"{motor_idx.name} mode display: {mode} (IP)")
-            elif self.__profile_mode_retries < PROFILE_MODE_RETRIES:
-                self.__profile_mode_retries += 1
+            else:
                 self.get_logger().warning(
                     f"{motor_idx.name} mode display {mode}, expected "
-                    f"{MOTOR_PROFILE_MODE} (IP); re-sending IP config "
-                    f"({self.__profile_mode_retries}/{PROFILE_MODE_RETRIES})")
-                self.__open_can.apply_ip_mode(motor_idx)
-                self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
-            else:
-                self.get_logger().error(
-                    f"{motor_idx.name} did not enter IP mode (display {mode}); "
-                    f"0x60C1 targets will be ignored until it does")
+                    f"{MOTOR_PROFILE_MODE} (IP)")
             return True
 
         supported = self.__open_can.decode_supported_modes(can_message)
@@ -718,7 +754,116 @@ class ArmHardwareNode(Node):
             self.get_logger().info(
                 f"{motor_idx.name} 0x60C2:{subindex:02d} = {value}")
             return True
+
+        status = self.__open_can.decode_statusword(can_message)
+        if status is not None:
+            self.get_logger().info(
+                f"{motor_idx.name} statusword 0x{status:04X} "
+                f"(IP active={bool(status & (1 << 12))})")
+            return True
         return False
+
+    def __advance_ip_sequence(self):
+        """Advance the paced IP configuration / enable handshake.
+
+        Runs one step per control cycle so each SDO has time to be processed.
+        The arm stays disabled until every drive answers 0x6061 with mode 7
+        and the CiA 402 enable sequence (0x06 -> 0x07 -> 0x0F -> 0x1F, with
+        bit 4 enabling the interpolator) is sent.
+        """
+        if self.__ip_config_step >= 0:
+            if self.__ip_config_wait > 0:
+                self.__ip_config_wait -= 1
+                return
+
+            if self.__ip_config_step == 0:
+                # Disable while changing the operating mode.
+                self.__open_can.set_controlword(0)
+            elif self.__ip_config_step == 1:
+                for motor_idx in JOINT_MESSAGE_IDS:
+                    self.__open_can.set_mode(
+                        motor_idx, MOTOR_PROFILE_MODE)
+            elif self.__ip_config_step == 2:
+                for motor_idx in JOINT_MESSAGE_IDS:
+                    self.__open_can.set_interpolation_time(
+                        motor_idx,
+                        MOTOR_INTERPOLATION_TIME_VALUE,
+                        MOTOR_INTERPOLATION_TIME_EXPONENT,
+                    )
+            elif self.__ip_config_step == 3:
+                self.__ip_mode_seen = {
+                    motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+                # Only the mode read is needed for the handshake.  Keeping
+                # this to one frame per motor avoids overrunning the drive's
+                # SDO server with the larger diagnostic set.
+                for motor_idx in JOINT_MESSAGE_IDS:
+                    self.__open_can.request_modes(motor_idx)
+                self.__ip_config_step = 4
+                self.__ip_config_wait = IP_MODE_RESPONSE_CYCLES
+                return
+            elif self.__ip_config_step == 4:
+                self.__evaluate_ip_configuration()
+                return
+
+            self.__ip_config_step += 1
+            self.__ip_config_wait = IP_CONFIG_STEP_CYCLES
+            return
+
+        if self.__ip_enable_step >= 0:
+            if self.__ip_enable_wait > 0:
+                self.__ip_enable_wait -= 1
+                return
+            if self.__ip_enable_step == 0:
+                self.__open_can.set_controlword(0x06)  # Shutdown
+            elif self.__ip_enable_step == 1:
+                self.__open_can.set_controlword(0x07)  # Switch on
+            elif self.__ip_enable_step == 2:
+                self.__open_can.set_controlword(0x0F)  # Enable operation
+            elif self.__ip_enable_step == 3:
+                # Bit 4 enables the IP interpolator; without it some drives
+                # stay in operation-enabled but ignore 0x60C1 records.
+                self.__open_can.set_controlword(0x1F)
+                self.__ip_enable_step = -1
+                self.__enable_pending = False
+                self.arm_enabled = True
+                self.get_logger().info("Arm enabled in IP mode (0x1F)")
+                # One-time diagnostic read-back for the log.  It does not
+                # gate motion; the mode handshake already passed.
+                self.__open_can.request_profile_diagnostics()
+                return
+            self.__ip_enable_step += 1
+            self.__ip_enable_wait = IP_CONFIG_STEP_CYCLES
+
+    def __evaluate_ip_configuration(self):
+        """Check the 0x6061 mode read-back and retry or fail the enable."""
+        missing = [
+            motor_idx for motor_idx, mode in self.__ip_mode_seen.items()
+            if mode != MOTOR_PROFILE_MODE]
+        if not missing:
+            self.get_logger().info(
+                "IP mode confirmed on base, shoulder, and elbow; "
+                "enabling drives")
+            self.__ip_config_step = -1
+            self.__ip_enable_step = 0
+            self.__ip_enable_wait = IP_CONFIG_STEP_CYCLES
+            return
+
+        names = ", ".join(motor_idx.name for motor_idx in missing)
+        self.__ip_config_retries += 1
+        if self.__ip_config_retries < IP_CONFIG_RETRIES:
+            self.get_logger().warning(
+                f"IP mode not confirmed on {names}; retrying "
+                f"({self.__ip_config_retries}/{IP_CONFIG_RETRIES})")
+            self.__ip_config_step = 0
+            self.__ip_config_wait = IP_CONFIG_STEP_CYCLES
+            return
+
+        self.get_logger().error(
+            f"IP mode not confirmed on {names} after "
+            f"{IP_CONFIG_RETRIES} attempts; arm stays disabled")
+        self.__ip_config_step = -1
+        self.__enable_pending = False
+        self.__enable_failed = True
 
     def request_position(self):
         """Ask the OpenCAN motors for their current positions.
@@ -745,11 +890,8 @@ class ArmHardwareNode(Node):
                 ArmJoint.SHOULDER if self.__velocity_toggle
                 else ArmJoint.ELBOW)
 
-        if self.__profile_diag_countdown > 0:
-            self.__profile_diag_countdown -= 1
-        elif self.__profile_diag_countdown == 0:
-            self.__profile_diag_countdown = -1
-            self.__open_can.request_profile_diagnostics()
+        if self.__enable_pending:
+            self.__advance_ip_sequence()
 
     def __publish_measured_angles(self):
         """Republish the latest measured angles for late subscribers.

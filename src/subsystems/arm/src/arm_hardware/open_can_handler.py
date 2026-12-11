@@ -110,6 +110,7 @@ class OPEN_CAN:
         SET_MAX_DECEL = 16     # max deceleration (0x60C6)
         SET_INTERPOLATED_POSITION = 17  # interpolated data record (0x60C1)
         SET_INTERPOLATION_TIME = 18     # interpolation time period (0x60C2)
+        SET_CONTROLWORD = 19            # raw controlword write (0x6040)
 
     # CANopen SDO command specifier: byte 0 of the frame.
     #
@@ -146,11 +147,12 @@ class OPEN_CAN:
     # frame are simply the little-endian bytes of the selected index.
     OBJECT = _ObjectIndex
 
-    # Controlword value used to enable the drive.  0x0F is the standard
-    # CiA 402 "Enable Operation" mask; these arm drives are configured
-    # around 0x2F, which also sets operation-mode-specific bit 5.  Keep the
-    # hardware-tested value in one place so changing it is explicit.
-    ENABLE_CONTROLWORD = 0x2F
+    # Controlword value used to enable the drive.  0x0F is CiA 402 "Enable
+    # Operation"; bit 4 (0x10) is "Enable interpolation" in IP mode, so the
+    # final value is 0x1F.  Bit 5 (0x20) is Profile Position's "change set
+    # immediately" bit and is reserved in IP mode, so leave it clear.  The
+    # enable sequence writes 0x06 -> 0x07 -> 0x0F -> 0x1F.
+    ENABLE_CONTROLWORD = 0x1F
 
     # Derived byte views for the original API.  These are computed from
     # OBJECT so the legacy names cannot drift from the canonical indices.
@@ -186,6 +188,7 @@ class OPEN_CAN:
         ID.SET_MAX_DECEL: OBJECT.MAX_DECELERATION,
         ID.SET_INTERPOLATED_POSITION: OBJECT.INTERPOLATED_DATA_RECORD,
         ID.SET_INTERPOLATION_TIME: OBJECT.INTERPOLATION_TIME_PERIOD,
+        ID.SET_CONTROLWORD: OBJECT.CONTROLWORD,
     }
 
     # SDO command specifier for each high-level operation.
@@ -209,6 +212,7 @@ class OPEN_CAN:
         ID.SET_MAX_DECEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_INTERPOLATED_POSITION: MESSAGE_TYPE.WRITE_4,
         ID.SET_INTERPOLATION_TIME: MESSAGE_TYPE.WRITE_1,
+        ID.SET_CONTROLWORD: MESSAGE_TYPE.WRITE_2,
     }
 
     # Number of payload bytes written for each write operation.
@@ -224,6 +228,7 @@ class OPEN_CAN:
         ID.SET_MAX_DECEL: 4,
         ID.SET_INTERPOLATED_POSITION: 4,
         ID.SET_INTERPOLATION_TIME: 1,
+        ID.SET_CONTROLWORD: 2,
     }
 
     READ_COMMANDS = frozenset({
@@ -547,15 +552,16 @@ class OpenCanHandler:
         for message_id in JOINT_MESSAGE_IDS.values():
             self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
 
-        if not enabled:
-            return
+    def set_controlword(self, value: int) -> None:
+        """Write a raw CiA 402 controlword value to every OpenCAN motor.
 
-        # The Teensy transport queues outgoing frames.  If it ever writes
-        # directly to a single TX mailbox, these enable and profile-velocity
-        # writes would need SDO write-ack spacing.
-        for motor_idx in JOINT_MESSAGE_IDS:
-            self.set_profile_velocity(
-                motor_idx, ARM_MOTOR_PARAMS[motor_idx].max_speed)
+        Used by the enable sequence (0x06 shutdown, 0x07 switch on, 0x0F
+        enable operation).  The normal hold/enable path uses
+        :meth:`set_enabled`.
+        """
+        for message_id in JOINT_MESSAGE_IDS.values():
+            self._send_command(
+                message_id, int32(value), OPEN_CAN.ID.SET_CONTROLWORD)
 
     # ------------------------------------------------------------------
     # Public API: read requests
@@ -682,6 +688,7 @@ class OpenCanHandler:
             self.request_object(
                 motor_idx, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
                 subindex=2)
+            self.request_status(motor_idx)
 
     def request_object(
         self, motor_idx: ArmJoint, object_index: int, subindex: int = 0
@@ -826,6 +833,27 @@ class OpenCanHandler:
         }
         enabled = [name for bit, name in names.items() if mask & (1 << bit)]
         return ", ".join(enabled) if enabled else "none"
+
+    def decode_abort(
+        self, can_message: Message
+    ) -> tuple[int, int, int] | None:
+        """Return ``(object_index, subindex, abort_code)`` for an SDO abort."""
+        try:
+            message_type = can_message.signals["MESSAGE_TYPE"].value
+            if message_type != OPEN_CAN.MESSAGE_TYPE.ABORT:
+                return None
+            index = (
+                can_message.signals["OPCODE_LSB"].value
+                | (can_message.signals["OPCODE_MSB"].value << 8))
+            subindex = can_message.signals["EMPTY"].value
+            data = [
+                can_message.signals[f"DATA{i}"].value for i in range(1, 5)
+            ]
+        except KeyError:
+            return None
+        abort_code = sum(
+            (data[byte] & 0xFF) << (8 * byte) for byte in range(4))
+        return index, int(subindex), abort_code
 
     def decode_raw(
         self, can_message: Message, object_index: int,
