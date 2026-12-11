@@ -206,7 +206,9 @@ streams target positions through `0x60C1` and the drive interpolates between
 them over the 40 ms `0x60C2` period, so motion stays continuous between
 control ticks instead of snapping to each position step. On every enable edge
 the node reads back `0x6061`, `0x6502`, and `0x60C2` and logs the active mode,
-supported drive modes, and interpolation period.
+supported drive modes, and interpolation period. If `0x6061` does not report
+mode 7, the node re-sends the IP configuration up to three times and logs an
+error rather than falling back to `0x607A`.
 
 Safety behaviour:
 

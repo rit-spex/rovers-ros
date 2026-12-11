@@ -10,8 +10,6 @@ from helpers.arm_constants import (
     JOINT_MESSAGE_IDS,
     MOTOR_INTERPOLATION_TIME_EXPONENT,
     MOTOR_INTERPOLATION_TIME_VALUE,
-    MOTOR_PROFILE_ACCEL_RAD_S2,
-    MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
 )
 from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
@@ -79,6 +77,7 @@ def test_send_angle_writes_target_position():
 
     params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
     ticks = int(0.5 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
     message = node.sent
     assert message.signals["MESSAGE_TYPE"].value == (
         OPEN_CAN.MESSAGE_TYPE.WRITE_4)
@@ -97,6 +96,7 @@ def test_hold_position_writes_the_measured_angle_as_target():
 
     params = ARM_MOTOR_PARAMS[ArmJoint.SHOULDER]
     ticks = int(0.25 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
     message = node.sent
     assert message.signals["MESSAGE_TYPE"].value == (
         OPEN_CAN.MESSAGE_TYPE.WRITE_4)
@@ -419,15 +419,15 @@ def test_decode_supported_modes_and_interpolation_time():
     assert handler.decode_interpolation_time(exponent) == (2, -2)
 
 
-def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
+def test_configure_profiles_writes_mode_and_interpolation_for_each_motor():
     node = _Node()
     handler = OpenCanHandler(node)
     handler.configure_profiles()
 
-    # Mode, interpolation value/exponent, profile accel/decel,
-    # max accel/decel per motor.
+    # IP mode needs only the mode and the interpolation value/exponent;
+    # the profile/max acceleration objects are deliberately skipped.
     frames = node.published
-    assert len(frames) == 7 * len(JOINT_MESSAGE_IDS)
+    assert len(frames) == 3 * len(JOINT_MESSAGE_IDS)
 
     mode_frame = frames[0]
     assert mode_frame.signals["OPCODE_LSB"].value == 0x60
@@ -444,18 +444,3 @@ def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
     assert exponent_frame.signals["EMPTY"].value == 2
     assert _payload(exponent_frame) == [
         MOTOR_INTERPOLATION_TIME_EXPONENT & 0xFF, 0, 0, 0]
-
-    # The accel payload is converted through the motor's tick calibration
-    # and must be positive even when ticks_per_rad is negative.
-    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
-    accel_frame = frames[3]
-    assert accel_frame.signals["OPCODE_LSB"].value == 0x83
-    ticks = int(MOTOR_PROFILE_ACCEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(accel_frame) == [
-        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
-
-    decel_frame = frames[4]
-    assert decel_frame.signals["OPCODE_LSB"].value == 0x84
-    ticks = int(MOTOR_PROFILE_DECEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(decel_frame) == [
-        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]

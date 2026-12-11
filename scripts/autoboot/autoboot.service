@@ -10,6 +10,11 @@ WorkingDirectory=@ROS_WS@
 Environment=HOME=@HOME@
 Environment=SHELL=/bin/bash
 ExecStart=/bin/bash @ROS_WS@/scripts/autoboot/autoboot.sh @AUTOBOOT_ARGS@
+# Ctrl-C is the graceful path for ros2 launch; SIGTERM can leave the launch
+# waiting on child nodes.  Bound the stop so a stuck node cannot hold the
+# unit in "deactivating" for the systemd default of 90 seconds.
+KillSignal=SIGINT
+TimeoutStopSec=15
 Restart=on-failure
 RestartSec=5
 

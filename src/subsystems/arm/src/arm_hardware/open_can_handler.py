@@ -40,10 +40,6 @@ from helpers.arm_constants import (
     MOTOR_FOR_MESSAGE,
     MOTOR_INTERPOLATION_TIME_EXPONENT,
     MOTOR_INTERPOLATION_TIME_VALUE,
-    MOTOR_MAX_ACCEL_RAD_S2,
-    MOTOR_MAX_DECEL_RAD_S2,
-    MOTOR_PROFILE_ACCEL_RAD_S2,
-    MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
 )
 from constants.CAN_constants import (
@@ -347,11 +343,13 @@ class OpenCanHandler:
         return message_id
 
     def send_angle(self, motor_idx: ArmJoint, angle: float) -> None:
-        """Write a target position in ticks to object 0x60C1 subindex 1.
+        """Write a target position in ticks to the interpolated data record.
 
-        IP mode consumes target positions from the interpolated data record
-        rather than the Profile Position target in 0x607A.  Rejects
-        non-finite angles and any target at or beyond one full revolution
+        The arm runs Interpolated Position (IP) mode, so every target goes
+        to 0x60C1 subindex 1.  There is deliberately no 0x607A fallback: if
+        the drive did not enter IP mode the target is ignored and the
+        enable-time mode read-back/log reports it.  Rejects non-finite
+        angles and any target at or beyond one full revolution
         (|angle| >= 360 deg); OpenCAN positions are single-turn values, so a
         larger command would wrap or overflow unexpectedly.
         """
@@ -504,32 +502,34 @@ class OpenCanHandler:
         self._send_command(
             message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_MAX_DECEL)
 
+    def apply_ip_mode(self, motor_idx: ArmJoint) -> None:
+        """Write IP mode and the interpolation period to one drive.
+
+        This is also the retry path used when the enable-time 0x6061
+        read-back shows the drive did not enter mode 7.
+        """
+        self.set_mode(motor_idx, MOTOR_PROFILE_MODE)
+        self.set_interpolation_time(
+            motor_idx,
+            MOTOR_INTERPOLATION_TIME_VALUE,
+            MOTOR_INTERPOLATION_TIME_EXPONENT,
+        )
+
     def configure_profiles(self) -> None:
-        """Configure IP mode and per-motor limits on every OpenCAN motor.
+        """Configure IP mode on every OpenCAN motor.
 
         Sent once per enable edge, before the controlword.  The values live
         in drive RAM and are re-applied on every enable, so no non-volatile
         save is required.  0x60C2 is set to the arm control period so the
         drive interpolates continuously between the target positions
-        streamed through 0x60C1.  Profile and max acceleration objects are
-        still written for drives that apply them as extra ceilings.
+        streamed through 0x60C1.
+
+        The profile/max acceleration objects are deliberately not written:
+        IP mode uses the interpolation period as its trajectory ramp, and
+        skipping them keeps the enable-time SDO burst small.
         """
         for motor_idx in JOINT_MESSAGE_IDS:
-            ticks = abs(ARM_MOTOR_PARAMS[motor_idx].ticks_per_rad)
-            self.set_mode(motor_idx, MOTOR_PROFILE_MODE)
-            self.set_interpolation_time(
-                motor_idx,
-                MOTOR_INTERPOLATION_TIME_VALUE,
-                MOTOR_INTERPOLATION_TIME_EXPONENT,
-            )
-            self.set_profile_acceleration(
-                motor_idx, int(MOTOR_PROFILE_ACCEL_RAD_S2 * ticks))
-            self.set_profile_deceleration(
-                motor_idx, int(MOTOR_PROFILE_DECEL_RAD_S2 * ticks))
-            self.set_max_acceleration(
-                motor_idx, int(MOTOR_MAX_ACCEL_RAD_S2 * ticks))
-            self.set_max_deceleration(
-                motor_idx, int(MOTOR_MAX_DECEL_RAD_S2 * ticks))
+            self.apply_ip_mode(motor_idx)
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.

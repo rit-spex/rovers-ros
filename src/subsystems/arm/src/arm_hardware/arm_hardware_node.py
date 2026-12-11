@@ -56,8 +56,10 @@ HOLD_REFRESH_SEC = 0.2
 CURRENT_POLL_CYCLES = 10
 
 # Give the enable-time configuration writes a few cycles to reach the drive
-# before reading back the mode and interpolation period.
+# before reading back the mode and interpolation period.  If the drive did
+# not enter IP mode, re-send the mode/interpolation writes and check again.
 PROFILE_DIAG_DELAY_CYCLES = 3
+PROFILE_MODE_RETRIES = 3
 
 
 class ArmHardwareNode(Node):
@@ -87,6 +89,7 @@ class ArmHardwareNode(Node):
         self.__feedback_refresh_counter = 0
         self.__current_poll_counter = 0
         self.__profile_diag_countdown = -1
+        self.__profile_mode_retries = 0
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
         self.__motors_torque = {
@@ -531,6 +534,7 @@ class ArmHardwareNode(Node):
             # interpolates between the streamed target positions.
             self.__open_can.configure_profiles()
             self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
+            self.__profile_mode_retries = 0
             self.get_logger().info("Arm enabled")
         self.__open_can.set_enabled(self.__torque_enabled)
 
@@ -682,10 +686,18 @@ class ArmHardwareNode(Node):
             if mode == MOTOR_PROFILE_MODE:
                 self.get_logger().info(
                     f"{motor_idx.name} mode display: {mode} (IP)")
-            else:
+            elif self.__profile_mode_retries < PROFILE_MODE_RETRIES:
+                self.__profile_mode_retries += 1
                 self.get_logger().warning(
                     f"{motor_idx.name} mode display {mode}, expected "
-                    f"{MOTOR_PROFILE_MODE} (IP)")
+                    f"{MOTOR_PROFILE_MODE} (IP); re-sending IP config "
+                    f"({self.__profile_mode_retries}/{PROFILE_MODE_RETRIES})")
+                self.__open_can.apply_ip_mode(motor_idx)
+                self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
+            else:
+                self.get_logger().error(
+                    f"{motor_idx.name} did not enter IP mode (display {mode}); "
+                    f"0x60C1 targets will be ignored until it does")
             return True
 
         supported = self.__open_can.decode_supported_modes(can_message)

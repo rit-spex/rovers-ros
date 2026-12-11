@@ -67,7 +67,10 @@ simulation-heavy packages (`rover_simulation`, `gazebo_sim_control`, and
 pointcloud. `source.sh --run` first stops `rovers-autoboot.service` if it is active and
 then runs `stop_stack.sh` to clear this workspace's previous rover/simulation
 processes (including Gazebo), so a stale stack cannot hold the status LED GPIO
-lines, CAN interface, or XBee radio. It then runs
+lines, CAN interface, or XBee radio. The service stop is requested
+non-blocking, then `stop_stack.sh` terminates the processes directly, so
+`--run` does not wait on systemd's default 90-second stop timeout. It then
+runs
 `ros2 launch main main_launch.xml`. If the build fails, `--run` is skipped.
 The autoboot unit is left enabled for the next boot; restart it with
 `sudo systemctl start rovers-autoboot.service`. Set
