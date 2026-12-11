@@ -5,7 +5,7 @@ import time
 
 import pytest
 from custom_interfaces.msg import ArmJointsPose, Velocity
-from std_msgs.msg import Bool, Float32, Int8, String, UInt8
+from std_msgs.msg import Bool, Float32, Int8, String, UInt8, UInt8MultiArray
 
 from arm_master.arm_master_node import (
     ArmMasterNode,
@@ -70,13 +70,18 @@ class _Log:
     def warning(self, message):
         self.messages.append(("warning", message))
 
+    def error(self, message):
+        self.messages.append(("error", message))
+
 
 def _make_node(ready=True):
     """Build a bare master with the fields the tests touch."""
     node = object.__new__(ArmMasterNode)
     node._ArmMasterNode__estop = False
     node._ArmMasterNode__arm_enabled = True
+    node._ArmMasterNode__hardware_armed = True
     node._ArmMasterNode__torque_enabled = True
+    node._ArmMasterNode__drive_faulted = False
     node._ArmMasterNode__control_source = ArmControlSource.TELEOP
     node._ArmMasterNode__ready = ready
     node._ArmMasterNode__readiness = JointReadiness(
@@ -323,6 +328,25 @@ def test_master_drops_ready_while_the_arm_is_disabled():
     assert node._ArmMasterNode__ready_publisher.values[-1] is False
 
 
+def test_master_drops_ready_while_hardware_is_not_armed():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__hardware_armed = False
+
+    node._ArmMasterNode__update()
+
+    assert node._ArmMasterNode__ready_publisher.values[-1] is False
+
+
+def test_master_tracks_the_hardware_armed_level():
+    node = _make_node(ready=True)
+
+    node._ArmMasterNode__on_hardware_armed_received(Bool(data=False))
+    assert node._ArmMasterNode__hardware_armed is False
+
+    node._ArmMasterNode__on_hardware_armed_received(Bool(data=True))
+    assert node._ArmMasterNode__hardware_armed is True
+
+
 def test_master_drops_ready_while_torque_is_disabled():
     node = _make_node(ready=True)
     node._ArmMasterNode__torque_enabled = False
@@ -330,6 +354,25 @@ def test_master_drops_ready_while_torque_is_disabled():
     node._ArmMasterNode__update()
 
     assert node._ArmMasterNode__ready_publisher.values[-1] is False
+
+
+def test_master_drops_ready_while_a_drive_is_faulted():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__drive_faulted = True
+
+    node._ArmMasterNode__update()
+
+    assert node._ArmMasterNode__ready_publisher.values[-1] is False
+
+
+def test_master_tracks_the_hardware_drive_fault():
+    node = _make_node()
+    node._ArmMasterNode__on_drive_fault_received(
+        UInt8MultiArray(data=[0, 2]))
+    assert node._ArmMasterNode__drive_faulted is True
+
+    node._ArmMasterNode__on_drive_fault_received(UInt8MultiArray(data=[]))
+    assert node._ArmMasterNode__drive_faulted is False
 
 
 def test_master_tracks_enable_and_torque_levels():

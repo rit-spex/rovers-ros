@@ -350,7 +350,9 @@ class Master(Node):
         The CAN transports drop outbound frames while ``/ESTOP`` is active,
         so an enable sent at the instant the stop clears can be swallowed.
         Republishing the level lets the arm/chassis nodes and the Teensy
-        re-arm as soon as the latch is gone.
+        re-arm as soon as the latch is gone.  ROS node levels are published
+        for both values so a late or restarted node always sees the current
+        state instead of relying on an edge it missed.
         """
         teensy_enables = (
             (self.__chassis_teensy_enabled,
@@ -378,8 +380,7 @@ class Master(Node):
              self.__science_node_enable_publisher),
         )
         for enabled, publisher in node_enables:
-            if enabled:
-                publisher.publish(Bool(data=True))
+            publisher.publish(Bool(data=bool(enabled)))
 
     def __on_quit_received(self, msg: Bool):
         self.get_logger().info("Quit message received, forwarding e-stop ...")

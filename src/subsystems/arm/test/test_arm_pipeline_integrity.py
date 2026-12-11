@@ -59,6 +59,7 @@ from helpers.arm_constants import (  # noqa: E402
     ACTION_ACTIVE_FLIPPING,
     ACTION_ACTIVE_IDLE,
     ARM_ENABLED_TOPIC,
+    ARM_HARDWARE_ARMED_TOPIC,
     ARM_JOINT_NAMES,
     ARM_JOINTS_BOUNDED_POSE_TOPIC,
     ARM_LIMIT_MODE_TOPIC,
@@ -112,6 +113,8 @@ class FakeArmHardware(Node):
         }
         self._torque_state_publisher = self.create_publisher(
             Bool, ARM_TORQUE_STATE_TOPIC, 10)
+        self._armed_publisher = self.create_publisher(
+            Bool, ARM_HARDWARE_ARMED_TOPIC, 10)
 
         for index, joint in enumerate(ARM_JOINT_NAMES):
             self.create_subscription(
@@ -186,6 +189,8 @@ class FakeArmHardware(Node):
             publisher.publish(Float32(data=float(sample)))
         self._torque_state_publisher.publish(
             Bool(data=bool(self.torque_enabled)))
+        self._armed_publisher.publish(
+            Bool(data=bool(self.enabled and not self.estop)))
 
 
 class FakeBasestation(Node):

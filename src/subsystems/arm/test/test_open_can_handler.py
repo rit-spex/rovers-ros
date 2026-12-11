@@ -8,8 +8,8 @@ from helpers.arm_constants import (
     ArmJoint,
     ARM_MOTOR_PARAMS,
     JOINT_MESSAGE_IDS,
-    MOTOR_PROFILE_ACCEL_RAD_S2,
-    MOTOR_PROFILE_DECEL_RAD_S2,
+    MOTOR_INTERPOLATION_TIME_EXPONENT,
+    MOTOR_INTERPOLATION_TIME_VALUE,
     MOTOR_PROFILE_MODE,
 )
 from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
@@ -77,11 +77,13 @@ def test_send_angle_writes_target_position():
 
     params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
     ticks = int(0.5 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
     message = node.sent
     assert message.signals["MESSAGE_TYPE"].value == (
         OPEN_CAN.MESSAGE_TYPE.WRITE_4)
-    assert message.signals["OPCODE_LSB"].value == 0x7A
+    assert message.signals["OPCODE_LSB"].value == 0xC1
     assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 1
     assert _payload(message) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
 
@@ -94,13 +96,98 @@ def test_hold_position_writes_the_measured_angle_as_target():
 
     params = ARM_MOTOR_PARAMS[ArmJoint.SHOULDER]
     ticks = int(0.25 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_4)
+    assert message.signals["OPCODE_LSB"].value == 0xC1
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 1
+    assert _payload(message) == [
+        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_set_target_position_writes_the_pp_guard():
+    """0x607A is a measured-pose guard, not the IP motion target."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_target_position(ArmJoint.BASE, 0.5)
+
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = int(0.5 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
     message = node.sent
     assert message.signals["MESSAGE_TYPE"].value == (
         OPEN_CAN.MESSAGE_TYPE.WRITE_4)
     assert message.signals["OPCODE_LSB"].value == 0x7A
     assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 0
     assert _payload(message) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_measured_pose_round_trips_to_the_measured_ticks():
+    """Preloading a measured pose must not turn into the joint-zero target."""
+    for measured_ticks in (0, 123456, -500000):
+        node = _Node()
+        handler = OpenCanHandler(node)
+        angle = handler._ticks_to_radians(ArmJoint.BASE, measured_ticks)
+        handler.set_target_position(ArmJoint.BASE, angle)
+
+        message = node.sent
+        written = sum(
+            (message.signals[f"DATA{i}"].value & 0xFF) << (8 * (i - 1))
+            for i in range(1, 5))
+        if written & 0x80000000:
+            written -= 0x100000000
+        assert abs(written - measured_ticks) <= 1
+
+
+def test_hold_ticks_writes_the_raw_measurement():
+    """The raw-tick hold skips the radian round trip and single-turn clamp."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.hold_ticks(ArmJoint.BASE, 3000000)
+
+    message = node.sent
+    assert message.signals["OPCODE_LSB"].value == 0xC1
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 1
+    assert _payload(message) == [
+        (3000000 >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_set_target_position_ticks_writes_the_raw_guard():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_target_position_ticks(ArmJoint.ELBOW, -7)
+
+    message = node.sent
+    assert message.signals["OPCODE_LSB"].value == 0x7A
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 0
+    assert _payload(message) == [
+        ((-7) >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_decode_position_returns_ticks_and_radians():
+    handler = OpenCanHandler(_Node())
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = 123456
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.POSITION_ACTUAL,
+        ticks,
+        4,
+    )
+
+    decoded = handler.decode_position(ArmJoint.BASE, message)
+
+    assert decoded is not None
+    decoded_ticks, angle = decoded
+    assert decoded_ticks == ticks
+    assert angle == pytest.approx(
+        (ticks - params.tick_offset) / params.ticks_per_rad)
 
 
 def test_set_velocity_writes_target_velocity_object():
@@ -300,21 +387,36 @@ def test_non_finite_angle_is_rejected():
     assert node.logger.messages
 
 
-def test_send_angle_rejects_a_full_turn():
+def test_send_angle_rejects_a_target_outside_the_tick_window():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.send_angle(ArmJoint.BASE, math.tau)
+    handler.send_angle(ArmJoint.BASE, 2.0)  # above the base tick window
     assert node.sent is None
-    assert any("360" in text for text in node.logger.messages)
+    assert any("calibrated window" in text for text in node.logger.messages)
 
-    handler.send_angle(ArmJoint.BASE, -math.tau - 0.1)
+    handler.send_angle(ArmJoint.BASE, -math.tau)
     assert node.sent is None
 
 
-def test_send_angle_allows_just_inside_a_full_turn():
+def test_send_angle_allows_a_target_inside_the_tick_window():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.send_angle(ArmJoint.BASE, math.tau - 0.01)
+    handler.send_angle(ArmJoint.BASE, 1.5)
+    assert node.sent is not None
+
+
+def test_measured_pose_guard_is_not_limited_by_the_target_window():
+    """0x607A must reproduce a past-180-degree measured pose."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_target_position(ArmJoint.BASE, 2.0)
+    assert node.sent is not None
+
+
+def test_raw_tick_hold_is_not_limited_by_the_target_window():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.hold_ticks(ArmJoint.BASE, 10**7)
     assert node.sent is not None
 
 
@@ -366,31 +468,127 @@ def test_set_max_acceleration_writes_ticks_to_0x60C5():
     assert message.signals["OPCODE_MSB"].value == 0x60
 
 
-def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
+def test_set_controlword_writes_a_raw_value_to_0x6040():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_controlword(0x1F)
+
+    assert len(node.published) == len(JOINT_MESSAGE_IDS)
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x40
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message)[:2] == [0x1F, 0x00]
+
+
+def test_set_controlword_for_targets_one_motor():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_controlword_for(ArmJoint.SHOULDER, 0x0F)
+
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.id == JOINT_MESSAGE_IDS[ArmJoint.SHOULDER]
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x40
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message)[:2] == [0x0F, 0x00]
+
+
+def test_set_enabled_for_targets_one_motor():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_enabled_for(ArmJoint.ELBOW, True)
+
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.id == JOINT_MESSAGE_IDS[ArmJoint.ELBOW]
+    assert _payload(message)[:2] == [OPEN_CAN.ENABLE_CONTROLWORD, 0x00]
+
+
+def test_decode_abort_reports_object_subindex_and_code():
+    handler = OpenCanHandler(_Node())
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.ABORT, 0x6060, 0x06020000, 4)
+    assert handler.decode_abort(message) == (0x6060, 0, 0x06020000)
+
+    reply = _reply(OPEN_CAN.MESSAGE_TYPE.READ_1, 0x6061, 7, 1)
+    assert handler.decode_abort(reply) is None
+
+
+def test_set_interpolation_time_writes_both_subindices():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_interpolation_time(ArmJoint.BASE, 4, -2)
+
+    value_frame, exponent_frame = node.published
+
+    assert value_frame.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_1)
+    assert value_frame.signals["OPCODE_LSB"].value == 0xC2
+    assert value_frame.signals["OPCODE_MSB"].value == 0x60
+    assert value_frame.signals["EMPTY"].value == 1
+    assert _payload(value_frame) == [4, 0, 0, 0]
+
+    assert exponent_frame.signals["EMPTY"].value == 2
+    assert _payload(exponent_frame) == [0xFE, 0, 0, 0]
+
+
+def test_decode_supported_modes_and_interpolation_time():
+    handler = OpenCanHandler(_Node())
+
+    supported = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.SUPPORTED_DRIVE_MODES,
+        0xCE,
+        4,
+    )
+    assert handler.decode_supported_modes(supported) == 0xCE
+    assert "IP" in handler.describe_supported_modes(0xCE)
+
+    value = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_1,
+        OPEN_CAN.OBJECT.INTERPOLATION_TIME_PERIOD,
+        4,
+        1,
+        subindex=1,
+    )
+    assert handler.decode_interpolation_time(value) == (1, 4)
+
+    exponent = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_1,
+        OPEN_CAN.OBJECT.INTERPOLATION_TIME_PERIOD,
+        -2,
+        1,
+        subindex=2,
+    )
+    assert handler.decode_interpolation_time(exponent) == (2, -2)
+
+
+def test_configure_profiles_writes_mode_and_interpolation_for_each_motor():
     node = _Node()
     handler = OpenCanHandler(node)
     handler.configure_profiles()
 
-    # Mode, profile accel, profile decel, max accel, max decel per motor.
+    # IP mode needs only the mode and the interpolation value/exponent;
+    # the profile/max acceleration objects are deliberately skipped.
     frames = node.published
-    assert len(frames) == 5 * len(JOINT_MESSAGE_IDS)
+    assert len(frames) == 3 * len(JOINT_MESSAGE_IDS)
 
     mode_frame = frames[0]
     assert mode_frame.signals["OPCODE_LSB"].value == 0x60
     assert mode_frame.signals["OPCODE_MSB"].value == 0x60
     assert _payload(mode_frame) == [MOTOR_PROFILE_MODE, 0, 0, 0]
 
-    # The accel payload is converted through the motor's tick calibration
-    # and must be positive even when ticks_per_rad is negative.
-    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
-    accel_frame = frames[1]
-    assert accel_frame.signals["OPCODE_LSB"].value == 0x83
-    ticks = int(MOTOR_PROFILE_ACCEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(accel_frame) == [
-        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+    value_frame = frames[1]
+    assert value_frame.signals["OPCODE_LSB"].value == 0xC2
+    assert value_frame.signals["EMPTY"].value == 1
+    assert _payload(value_frame) == [
+        MOTOR_INTERPOLATION_TIME_VALUE, 0, 0, 0]
 
-    decel_frame = frames[2]
-    assert decel_frame.signals["OPCODE_LSB"].value == 0x84
-    ticks = int(MOTOR_PROFILE_DECEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(decel_frame) == [
-        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+    exponent_frame = frames[2]
+    assert exponent_frame.signals["EMPTY"].value == 2
+    assert _payload(exponent_frame) == [
+        MOTOR_INTERPOLATION_TIME_EXPONENT & 0xFF, 0, 0, 0]

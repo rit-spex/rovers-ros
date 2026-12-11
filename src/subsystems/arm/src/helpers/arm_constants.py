@@ -224,6 +224,9 @@ VELOCITY_TOPIC = "/ARM/CMD_VELOCITY"
 # A fired solenoid is an event, not a target state: one message sends one
 # strike, and the Teensy retracts the solenoid on its own.
 FIRE_SOLENOID_TOPIC = "/ARM/HARDWARE/FIRE_SOLENOID"
+# Explicit CiA 402 fault-reset request.  `true` starts one reset sequence;
+# `false` only re-arms the edge latch.
+ARM_FAULT_RESET_TOPIC = "/ARM/HARDWARE/FAULT_RESET"
 
 # The master owns this topic and forwards only the gripper/solenoid
 # commands the end effector executes.
@@ -373,6 +376,11 @@ FEEDBACK_TIMEOUT_SEC = 0.25
 
 # Republish the hardware torque level so a late-starting master still sees it.
 TORQUE_STATE_REFRESH_SEC = 1.0
+
+# Backoff before retrying a failed enabled sequence.  The global master also
+# republishes the enable level every second, so this mainly shortens recovery
+# after a transient SDO loss and lets a successful fault reset re-arm at once.
+ENABLE_RETRY_SEC = 0.5
 
 # ---------------------------------------------------------------------------
 # Co-bot compliant guidance
@@ -671,6 +679,17 @@ ARM_ACTION_TORQUE_REQUEST_TOPIC = "/ARM/ACTION/TORQUE_REQUEST"
 # Hardware-reported torque level.  arm_master_node consumes it for readiness.
 ARM_TORQUE_STATE_TOPIC = "/ARM/STATE/TORQUE_ENABLED"
 
+# Hardware-reported armed state.  Unlike ARM_ENABLED_TOPIC (the commanded
+# enable level), this is true only after the hardware has confirmed IP mode
+# and Operation Enabled and is actually streaming targets.  arm_master_node
+# consumes it so /ARM/READY cannot be true during the enable sequence.
+ARM_HARDWARE_ARMED_TOPIC = "/ARM/STATE/HARDWARE_ARMED"
+
+# Hardware-reported drive fault / not-operation-enabled state.
+# std_msgs/UInt8MultiArray of joint indices in ARM_JOINT_NAMES order;
+# an empty array means every OpenCAN drive is healthy.
+ARM_DRIVE_FAULT_TOPIC = "/ARM/STATE/DRIVE_FAULT"
+
 
 # =============================================================================
 # Motor identity and calibration
@@ -774,12 +793,21 @@ MAX_ANG_VEL = min(ARM_MOTOR_MAX_ANG_VEL)
 ANGULAR_SPEED_RAMP_TIME = 1.0
 
 # CiA 402 drive-profile configuration written to every OpenCAN motor on the
-# enable edge.  Values are joint-space [rad/s^2]; the handler converts them
-# to encoder pulses/s^2 with each motor's ticks_per_rad.
-MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
+# enable edge.  The OpenCAN joints run Interpolated Position (IP) mode: the
+# host streams target positions at the arm control rate and the drive
+# interpolates between them over 0x60C2.  This keeps the motion continuous
+# at 25 Hz without the drive snapping to each individual target step.
+MOTOR_PROFILE_MODE = 7  # 0x6060: 7 = Interpolated Position (IP)
+# 0x60C2 interpolation time period = value * 10**exponent seconds.
+# 4 * 10^-2 = 40 ms, matching the 25 Hz control period.
+MOTOR_INTERPOLATION_TIME_VALUE = 4
+MOTOR_INTERPOLATION_TIME_EXPONENT = -2
+# Profile acceleration/deceleration and the hard ceilings are retained for
+# drives that still apply them, but IP mode's interpolation time owns the
+# trajectory ramp.  Values are joint-space [rad/s^2] and the handler
+# converts them to encoder pulses/s^2 with each motor's ticks_per_rad.
 MOTOR_PROFILE_ACCEL_RAD_S2 = 1.5
 MOTOR_PROFILE_DECEL_RAD_S2 = 2.0
-# CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
 MOTOR_MAX_ACCEL_RAD_S2 = MOTOR_PROFILE_ACCEL_RAD_S2
 MOTOR_MAX_DECEL_RAD_S2 = MOTOR_PROFILE_DECEL_RAD_S2
 

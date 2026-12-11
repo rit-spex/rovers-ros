@@ -9,17 +9,25 @@ here instead of silently swapping two joints on the hardware path.
 import pytest
 
 from helpers.arm_constants import (
+    ACTION_OUTPUT_RATE_HZ,
     ARM_JOINTS,
     ARM_JOINT_NAMES,
     ARM_MOTOR_MAX_ANG_VEL,
     ARM_MOTOR_PARAMS,
     ArmJoint,
+    CONTROL_RATE_HZ,
     CURRENT_ANGLE_TOPICS,
+    DT,
     JOINT_CURRENT_TOPICS,
     JOINT_TARGET_TOPICS,
     MECHANICAL_LIMITS,
+    MOTOR_INTERPOLATION_TIME_EXPONENT,
+    MOTOR_INTERPOLATION_TIME_VALUE,
     MOTOR_JOINT_NAMES,
+    MOTOR_PROFILE_MODE,
     TARGET_ANGLE_TOPICS,
+    TELEOP_PUBLISH_RATE_HZ,
+    TELEOP_WATCHDOG_RATE_HZ,
 )
 
 # The five 5-DOF joints, in ARM_JOINT_NAMES order.
@@ -93,3 +101,20 @@ def test_aliases_refer_to_the_enum():
     assert ELBOW is ArmJoint.ELBOW
     assert WRIST_BEND is ArmJoint.WRIST_BEND
     assert WRIST_TWIST is ArmJoint.WRIST_TWIST
+
+
+def test_control_rates_come_from_one_source():
+    """Every producer and the write path share the same control period."""
+    assert DT == pytest.approx(1.0 / CONTROL_RATE_HZ)
+    assert TELEOP_PUBLISH_RATE_HZ == CONTROL_RATE_HZ
+    assert ACTION_OUTPUT_RATE_HZ == CONTROL_RATE_HZ
+    # The teleop watchdog is a liveness check, not a second control clock.
+    assert TELEOP_WATCHDOG_RATE_HZ < CONTROL_RATE_HZ
+
+
+def test_open_can_joints_use_ip_mode_at_the_control_rate():
+    """The OpenCAN drives interpolate over exactly one control period."""
+    assert MOTOR_PROFILE_MODE == 7  # CiA 402 Interpolated Position
+    period = (MOTOR_INTERPOLATION_TIME_VALUE
+              * 10.0 ** MOTOR_INTERPOLATION_TIME_EXPONENT)
+    assert period == pytest.approx(DT)

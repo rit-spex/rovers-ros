@@ -168,6 +168,7 @@ counter, so a repeated stall is still a visible new event.
 - MUST ignore producer poses while E-stop is asserted.
 - MUST reject any pose containing a non-finite joint angle.
 - MUST require fresh, finite feedback from all five joints for `/ARM/READY`.
+- MUST require an empty `/ARM/STATE/DRIVE_FAULT` for `/ARM/READY`.
 - MUST gate end-effector commands on `/ARM_READY` and E-stop.
 - MUST stop authorizing new poses on ownership release. The safety layer
   decelerates and holds the last bounded target; an action driver release also
@@ -200,7 +201,10 @@ counter, so a repeated stall is still a visible new event.
 
 - `/ESTOP` is false,
 - the arm is enabled,
+- the hardware reports `/ARM/STATE/HARDWARE_ARMED` true,
 - OpenCAN torque is enabled,
+- `/ARM/STATE/DRIVE_FAULT` is empty (no faulted or not-operation-enabled
+  drive),
 - every one of the five measured joints has a finite sample within the
   feedback timeout.
 
@@ -415,6 +419,25 @@ final defense-in-depth layer, not a policy owner.
 - MUST follow the five target topics produced by safety.
 - MUST follow the torque level published by the arm master.
 - MUST publish measured joint angles and available velocity feedback.
+- MUST publish `/ARM/STATE/DRIVE_FAULT` with the indices of any drive that is
+  faulted or has dropped out of Operation Enabled; an empty array means
+  healthy.
+- MUST publish `/ARM/STATE/HARDWARE_ARMED` true only after every OpenCAN
+  drive has confirmed mode 7, the interpolation period, and Operation
+  Enabled; the arm master MUST include it in `/ARM/READY`.
+- MUST retry a failed enable sequence while the enable level is still
+  requested and no drive is faulted, without requiring a new operator edge.
+- MUST re-arm after a successful explicit fault reset when the enable level
+  is still requested.
+- MUST NOT arm a drive until every OpenCAN drive reports mode 7 and
+  Operation Enabled, and MUST NOT preload a cached position tick that is
+  older than the feedback timeout.
+- MUST confirm the configured `0x60C2` interpolation period before arming.
+- MUST stream `0x60C1:01` every control cycle while IP mode is active, even
+  when the target is unchanged, so the drive's interpolation buffer cannot
+  starve.
+- MUST run the explicit `/ARM/HARDWARE/FAULT_RESET` sequence only while the
+  arm is disabled, torque is enabled, and E-stop is clear.
 - MUST reject non-finite targets.
 - MUST enforce its final hardware envelope. A target outside the envelope is
   dropped or clamped with an error, never silently passed through.
@@ -562,6 +585,7 @@ updated together.
 | --- | --- | --- | --- |
 | `/ESTOP` | global rover master | all safety-relevant nodes | Level-triggered stop |
 | `/ARM/STATE/ENABLED` | global rover master | arm master, hardware | Arm enable level |
+| `/ARM/STATE/HARDWARE_ARMED` | hardware | arm master | Hardware completed IP enable |
 | `/ARM/COMMAND` | basestation | arm master, action driver | Partitioned semantic commands |
 | `/ARM/CONTROL/REQUEST` | operator | arm master | Control ownership request |
 | `/ARM/TELEOP/CMD_VELOCITY` | teleop | arm master | Normalized Cartesian intent |
