@@ -168,6 +168,7 @@ counter, so a repeated stall is still a visible new event.
 - MUST ignore producer poses while E-stop is asserted.
 - MUST reject any pose containing a non-finite joint angle.
 - MUST require fresh, finite feedback from all five joints for `/ARM/READY`.
+- MUST require an empty `/ARM/STATE/DRIVE_FAULT` for `/ARM/READY`.
 - MUST gate end-effector commands on `/ARM_READY` and E-stop.
 - MUST stop authorizing new poses on ownership release. The safety layer
   decelerates and holds the last bounded target; an action driver release also
@@ -201,6 +202,8 @@ counter, so a repeated stall is still a visible new event.
 - `/ESTOP` is false,
 - the arm is enabled,
 - OpenCAN torque is enabled,
+- `/ARM/STATE/DRIVE_FAULT` is empty (no faulted or not-operation-enabled
+  drive),
 - every one of the five measured joints has a finite sample within the
   feedback timeout.
 
@@ -415,6 +418,18 @@ final defense-in-depth layer, not a policy owner.
 - MUST follow the five target topics produced by safety.
 - MUST follow the torque level published by the arm master.
 - MUST publish measured joint angles and available velocity feedback.
+- MUST publish `/ARM/STATE/DRIVE_FAULT` with the indices of any drive that is
+  faulted or has dropped out of Operation Enabled; an empty array means
+  healthy.
+- MUST NOT arm a drive until every OpenCAN drive reports mode 7 and
+  Operation Enabled, and MUST NOT preload a cached position tick that is
+  older than the feedback timeout.
+- MUST confirm the configured `0x60C2` interpolation period before arming.
+- MUST stream `0x60C1:01` every control cycle while IP mode is active, even
+  when the target is unchanged, so the drive's interpolation buffer cannot
+  starve.
+- MUST run the explicit `/ARM/HARDWARE/FAULT_RESET` sequence only while the
+  arm is disabled, torque is enabled, and E-stop is clear.
 - MUST reject non-finite targets.
 - MUST enforce its final hardware envelope. A target outside the envelope is
   dropped or clamped with an error, never silently passed through.

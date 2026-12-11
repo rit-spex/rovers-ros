@@ -224,6 +224,9 @@ VELOCITY_TOPIC = "/ARM/CMD_VELOCITY"
 # A fired solenoid is an event, not a target state: one message sends one
 # strike, and the Teensy retracts the solenoid on its own.
 FIRE_SOLENOID_TOPIC = "/ARM/HARDWARE/FIRE_SOLENOID"
+# Explicit CiA 402 fault-reset request.  `true` starts one reset sequence;
+# `false` only re-arms the edge latch.
+ARM_FAULT_RESET_TOPIC = "/ARM/HARDWARE/FAULT_RESET"
 
 # The master owns this topic and forwards only the gripper/solenoid
 # commands the end effector executes.
@@ -670,6 +673,11 @@ ARM_TORQUE_ENABLED_TOPIC = "/ARM/HARDWARE/TORQUE_ENABLED"
 ARM_ACTION_TORQUE_REQUEST_TOPIC = "/ARM/ACTION/TORQUE_REQUEST"
 # Hardware-reported torque level.  arm_master_node consumes it for readiness.
 ARM_TORQUE_STATE_TOPIC = "/ARM/STATE/TORQUE_ENABLED"
+
+# Hardware-reported drive fault / not-operation-enabled state.
+# std_msgs/UInt8MultiArray of joint indices in ARM_JOINT_NAMES order;
+# an empty array means every OpenCAN drive is healthy.
+ARM_DRIVE_FAULT_TOPIC = "/ARM/STATE/DRIVE_FAULT"
 
 
 # =============================================================================

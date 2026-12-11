@@ -110,6 +110,7 @@ from helpers.arm_constants import (
     ARM_COMMAND_TOPIC,
     ARM_CONTROL_REQUEST_TOPIC,
     ARM_CONTROL_SOURCE_TOPIC,
+    ARM_DRIVE_FAULT_TOPIC,
     ARM_ENABLED_TOPIC,
     ARM_ERROR_REASON_TOPIC,
     ARM_ERROR_REJECTED,
@@ -234,6 +235,7 @@ class ArmMasterNode(Node):
         self.__estop = False
         self.__arm_enabled = False
         self.__torque_enabled = False
+        self.__drive_faulted = False
         self.__control_source = ArmControlSource.TELEOP
         self.__ready = False
         self.__readiness = JointReadiness(
@@ -330,6 +332,9 @@ class ArmMasterNode(Node):
             Bool, ARM_TORQUE_STATE_TOPIC,
             self.__on_torque_state_received, 10)
         self.create_subscription(
+            UInt8MultiArray, ARM_DRIVE_FAULT_TOPIC,
+            self.__on_drive_fault_received, 10)
+        self.create_subscription(
             Bool, ARM_ACTION_TORQUE_REQUEST_TOPIC,
             self.__on_torque_request_received, 10)
         for joint in ARM_JOINT_NAMES:
@@ -381,6 +386,18 @@ class ArmMasterNode(Node):
             return
         self.__torque_enabled = enabled
         self.get_logger().info(f"Arm torque level: {enabled}")
+
+    def __on_drive_fault_received(self, msg: UInt8MultiArray):
+        """Track the hardware's drive fault state for readiness."""
+        faulted = bool(msg.data)
+        if faulted == self.__drive_faulted:
+            return
+        self.__drive_faulted = faulted
+        if faulted:
+            self.get_logger().error(
+                f"Arm hardware drive fault on joints {list(msg.data)}")
+        else:
+            self.get_logger().info("Arm hardware drive fault cleared")
 
     def __on_torque_request_received(self, msg: Bool):
         """Track the action driver's requested torque level."""
@@ -894,6 +911,7 @@ class ArmMasterNode(Node):
             not self.__estop
             and self.__arm_enabled
             and self.__torque_enabled
+            and not self.__drive_faulted
             and self.__readiness.ready()
             and all(math.isfinite(angle) for angle in self.__measured))
         if ready != self.__ready:

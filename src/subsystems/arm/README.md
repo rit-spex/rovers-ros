@@ -187,6 +187,7 @@ Inputs:
 | --- | --- | --- |
 | `/ARM/JOINT/TARGET_*` | `std_msgs/Float32` | Joint targets [rad]; ignored unless the arm is enabled |
 | `/ARM/HARDWARE/FIRE_SOLENOID` | `std_msgs/Bool` | `true` fires one strike; `false` is ignored |
+| `/ARM/HARDWARE/FAULT_RESET` | `std_msgs/Bool` | `true` starts one explicit CiA 402 fault reset; `false` re-arms the edge |
 | `/ARM/STATE/ENABLED` | `std_msgs/Bool` | Arm enable level from the global rover master |
 | `/ESTOP` | `std_msgs/Bool` | Level-triggered stop latch |
 | `/ARM/HARDWARE/TORQUE_ENABLED` | `std_msgs/Bool` | OpenCAN torque level published by the arm master; the hardware follows it |
@@ -199,19 +200,65 @@ Outputs:
 | `/ARM/JOINT/CURRENT_*` | `std_msgs/Float32` | Measured joint angles [rad] |
 | `/ARM/JOINT/CURRENT_VELOCITY_*` | `std_msgs/Float32` | OpenCAN joint velocity feedback [rad/s] |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied torque level; republished periodically for late subscribers |
+| `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | Faulted / not-operation-enabled OpenCAN joint indices; empty = healthy |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
 
-The three OpenCAN joints run IP mode at the 25 Hz arm control rate. The host
-streams target positions through `0x60C1` and the drive interpolates between
-them over the 40 ms `0x60C2` period, so motion stays continuous between
-control ticks instead of snapping to each position step. On every enable edge
-the node reads back `0x6061`, `0x6502`, and `0x60C2` and logs the active mode,
-supported drive modes, and interpolation period. If `0x6061` does not report
-mode 7, the node re-sends the IP configuration up to three times and logs an
-error rather than falling back to `0x607A`. The handshake never writes a zero
-controlword or otherwise drops torque; before asserting `0x1F` it writes each
-measured joint angle to `0x60C1:01`, so enabling interpolation cannot latch a
-zero or stale target.
+The three OpenCAN joints run IP mode at the 25 Hz arm control rate. On an
+enable edge the node does not write `0x1F` blind. It paces the sequence over
+control cycles: `0x0F` (operation enabled, interpolation disabled), then mode
+7 and the 40 ms `0x60C2` period, then it requests `0x6061`. Only when all
+three drives report mode 7 does it preload `0x60C1:01` with the measured pose
+and write `0x1F` (Enable Operation + Enable Interpolation). It then requests
+`0x6041` and only arms the node when every drive reports Operation Enabled
+(bit 2). If a drive is still in Profile Position, controlword bit 4 there is a
+new set-point and the zero target would move the arm, so any missing
+confirmation leaves the drives on `0x0F` and retries on the next enable level.
+It then streams target positions through `0x60C1:01` every control cycle, even
+when the target is unchanged, so a drive's interpolation buffer never starves;
+the drive interpolates continuously between control ticks instead of snapping
+to each position step.
+
+The `0x6502` read-back is diagnostic and is requested once after enabling.
+`0x6061`, `0x60C2`, and `0x6041` gate the enable sequence, so the first `0x1F`
+is never asserted while a drive is in another mode, the interpolation period
+is not silently wrong, and the node is never marked enabled while a drive is
+not in Operation Enabled. The cached `0x6061` values are cleared at the start
+of every enable/torque-on edge and re-read.
+The measured `0x6064` tick is written to `0x60C1:01` twice, one interpolation
+period apart, so a multi-point FIFO/spline buffer has a valid previous point;
+the raw tick is used directly, with no single-turn radian round-trip. The same
+raw tick is also written to `0x607A`: IP mode ignores that object, but if a
+drive reset to Profile Position mid-run, bit 4 then means "hold here" instead
+of "move to the power-on zero target".
+
+The statusword (`0x6041`) and error code (`0x603F`) are polled every 0.4 s.
+`0x6041` bit 3 is the drive fault bit; a transition into fault is logged with
+the error code so a tripped drive cannot silently ignore `0x60C1`. A latched
+fault, or a drive that drops out of Operation Enabled, clears local motion
+readiness and is published on `/ARM/STATE/DRIVE_FAULT` (joint indices; empty
+= healthy). The arm master includes that topic in `/ARM/READY`, so the
+planner and safety nodes stop publishing motion while a drive is faulted. A
+faulted drive is held with `0x0F` and the enable sequence refuses `0x1F`
+until it clears. An explicit `/ARM/HARDWARE/FAULT_RESET` edge runs the CiA 402
+Shutdown → fault-reset (`0x0086`) → Shutdown sequence on the faulted drives
+only, then re-reads the status; it is refused while the arm is enabled,
+torque is off, or E-stop is latched. The reset momentarily drops torque on the
+faulted drive, which is not holding anyway.
+
+The 200 ms hold heartbeat writes the measured pose to `0x60C1:01` first and
+never asserts a controlword for a joint whose `0x6064` sample is stale. A
+cached tick is only used while it is younger than `FEEDBACK_TIMEOUT_SEC`, so
+a drive power-cycle cannot make the node preload the pre-reset position.
+Controlword writes are per motor: one silent drive does not stop the other
+two from being held. The hold uses `0x0F` (operation enabled, interpolation
+disabled) until IP has been confirmed, then `0x1F`. Controlword `0` is written
+only for explicit torque-off.
+
+Torque is removed only on an explicit torque-off request (for example the
+resting action); E-stop, disable, and shutdown all keep the drives holding
+the measured pose. A torque re-enable and every enable edge re-run the paced
+mode-confirmation sequence before writing `0x1F`, so a drive reset cannot
+resume a stale target.
 
 Safety behaviour:
 
@@ -233,8 +280,11 @@ Safety behaviour:
   frame, or a drive that times out a quiet controlword, cannot let the arm
   sag under gravity.
 - Measured angles keep flowing while the arm is disabled so a planner can
-  initialize, and each joint is refreshed periodically for late subscribers.
-- `destroy_node()` makes a best-effort attempt to disable the motors.
+  initialize. There is no periodic cached-angle republish: the `CURRENT_*`
+  topic age stays a true feedback-liveness signal, so a silent drive cannot
+  be masked by a stale value.
+- `destroy_node()` makes a best-effort attempt to hold the measured pose
+  instead of disabling the motors, so a node restart does not drop the arm.
 
 ## `arm_end_effector_node`
 
@@ -339,6 +389,7 @@ Inputs:
 | `/ARM/ACTION/TORQUE_REQUEST` | `std_msgs/Bool` | Torque intent from the action driver |
 | `/ARM/STATE/ENABLED` | `std_msgs/Bool` | Arm enable level from the global rover master |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied OpenCAN torque level from the hardware |
+| `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | Hardware drive fault/not-ready joint indices; blocks `/ARM/READY` |
 | `/ARM/JOINT/CURRENT_*` | `std_msgs/Float32` | Five measured joint angles [rad] |
 | `/ARM/JOINT/TORQUE_*` | `std_msgs/Float32` | Raw CiA 402 torque for base/shoulder/elbow |
 | `/ARM/JOINT/MOTOR_CURRENT_*` | `std_msgs/Float32` | Raw CiA 402 motor current for base/shoulder/elbow |

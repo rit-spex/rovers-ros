@@ -107,6 +107,89 @@ def test_hold_position_writes_the_measured_angle_as_target():
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
 
 
+def test_set_target_position_writes_the_pp_guard():
+    """0x607A is a measured-pose guard, not the IP motion target."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_target_position(ArmJoint.BASE, 0.5)
+
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = int(0.5 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_4)
+    assert message.signals["OPCODE_LSB"].value == 0x7A
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 0
+    assert _payload(message) == [
+        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_measured_pose_round_trips_to_the_measured_ticks():
+    """Preloading a measured pose must not turn into the joint-zero target."""
+    for measured_ticks in (0, 123456, -500000):
+        node = _Node()
+        handler = OpenCanHandler(node)
+        angle = handler._ticks_to_radians(ArmJoint.BASE, measured_ticks)
+        handler.set_target_position(ArmJoint.BASE, angle)
+
+        message = node.sent
+        written = sum(
+            (message.signals[f"DATA{i}"].value & 0xFF) << (8 * (i - 1))
+            for i in range(1, 5))
+        if written & 0x80000000:
+            written -= 0x100000000
+        assert abs(written - measured_ticks) <= 1
+
+
+def test_hold_ticks_writes_the_raw_measurement():
+    """The raw-tick hold skips the radian round trip and single-turn clamp."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.hold_ticks(ArmJoint.BASE, 3000000)
+
+    message = node.sent
+    assert message.signals["OPCODE_LSB"].value == 0xC1
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 1
+    assert _payload(message) == [
+        (3000000 >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_set_target_position_ticks_writes_the_raw_guard():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_target_position_ticks(ArmJoint.ELBOW, -7)
+
+    message = node.sent
+    assert message.signals["OPCODE_LSB"].value == 0x7A
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 0
+    assert _payload(message) == [
+        ((-7) >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_decode_position_returns_ticks_and_radians():
+    handler = OpenCanHandler(_Node())
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = 123456
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.POSITION_ACTUAL,
+        ticks,
+        4,
+    )
+
+    decoded = handler.decode_position(ArmJoint.BASE, message)
+
+    assert decoded is not None
+    decoded_ticks, angle = decoded
+    assert decoded_ticks == ticks
+    assert angle == pytest.approx(
+        (ticks - params.tick_offset) / params.ticks_per_rad)
+
+
 def test_set_velocity_writes_target_velocity_object():
     node = _Node()
     handler = OpenCanHandler(node)
@@ -382,6 +465,32 @@ def test_set_controlword_writes_a_raw_value_to_0x6040():
     assert message.signals["OPCODE_LSB"].value == 0x40
     assert message.signals["OPCODE_MSB"].value == 0x60
     assert _payload(message)[:2] == [0x1F, 0x00]
+
+
+def test_set_controlword_for_targets_one_motor():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_controlword_for(ArmJoint.SHOULDER, 0x0F)
+
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.id == JOINT_MESSAGE_IDS[ArmJoint.SHOULDER]
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x40
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message)[:2] == [0x0F, 0x00]
+
+
+def test_set_enabled_for_targets_one_motor():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_enabled_for(ArmJoint.ELBOW, True)
+
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.id == JOINT_MESSAGE_IDS[ArmJoint.ELBOW]
+    assert _payload(message)[:2] == [OPEN_CAN.ENABLE_CONTROLWORD, 0x00]
 
 
 def test_decode_abort_reports_object_subindex_and_code():
