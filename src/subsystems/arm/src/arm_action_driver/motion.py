@@ -77,6 +77,9 @@ class MoveController:
         self.host = host
         self.state = MoveState()
         self.completed_hold = None
+        # Control period for the output ramp.  The driver updates this from
+        # its measured tick period each cycle.
+        self.dt = DT
 
     # ------------------------------------------------------------------
     # Masking
@@ -337,7 +340,7 @@ class MoveController:
                 speed = min(
                     ACTION_MOVE_SPEED_RAD_S,
                     float(ARM_MOTOR_MAX_ANG_VEL[index]))
-            step = speed * DT
+            step = speed * self.dt
             if abs(delta) <= step:
                 output[index] = goal[index]
             else:

@@ -290,6 +290,13 @@ python3 src/subsystems/arm/tools/tune_gravity.py \
     --output src/subsystems/arm/config/gravity_model.yaml
 ```
 
+At startup `arm_calibration_node` asks whether the end effector gripper is
+installed. Pass `-p end_effector:=on` or `-p end_effector:=off` to skip the
+prompt. The selected mode is written to `/tmp/arm_calibration_mode`, and
+`tune_gravity.py` reads it by default so a wrist-only run fits the wrist mass
+without the gripper. Override it with `--end-effector on|off` when fitting a
+CSV from a different configuration.
+
 The scripted calibration grid covers shoulder 0..90 deg, elbow -60..0 deg,
 and wrist bend -30..30 deg. The wrist variation is required to separate the
 forearm and tool mass groups.
@@ -524,6 +531,9 @@ Outputs:
 Shaping is owned by the node and its shared constants:
 
 - Identity per-axis signs (the basestation normalizes device orientation), deadzone with entry hysteresis, and a power curve.
+- A release sample is published immediately even if it lands inside the
+  normal control-rate window, so the stop cannot be lost when the
+  basestation's short zero burst ends.
 - A dropout hold bridges brief zero samples; an axis that stops refreshing
   is zeroed after `TELEOP_INPUT_TIMEOUT_SEC`.
 - Linear and angular vectors are scaled to unit magnitude before the
@@ -543,8 +553,8 @@ node still owns base, shoulder, and elbow.
 
 - Publishes `TEENSY_HEARTBEAT` at 10 Hz so `master_node` can consider the arm
   alive.
-- Publishes `READ_WRIST_BEND` and `READ_WRIST_TWIST` at 20 Hz with both wrists
-  pinned at `0 rad`.
+- Publishes `READ_WRIST_BEND` and `READ_WRIST_TWIST` at the arm control rate
+  with both wrists pinned at `0 rad`.
 - Follows `/ARM/STATE/ENABLED` and the raw `CAN/TX/ARM/ENABLE_ARM` frame.
 - Disables while `/ESTOP` is asserted.
 

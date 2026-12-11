@@ -7,6 +7,10 @@ Run the sniffer with a CSV path, move the arm through static poses, then:
         /tmp/arm_calibration.csv \
         --output src/subsystems/arm/config/gravity_model.yaml
 
+By default the selected calibration mode is read from
+``CALIBRATION_MODE_FILE``.  Pass ``--end-effector on`` or
+``--end-effector off`` to override it and use the matching tool mass group.
+
 The fit is linear in the per-group mass scale factors and the raw-torque
 bias, so plain least squares is enough.  The CSV angles are in degrees
 (the sniffer's format); the model works in radians.
@@ -23,11 +27,15 @@ import sys
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "src"))
 
+from helpers.arm_constants import CALIBRATION_MODE_FILE  # noqa: E402
+from helpers.calibration import read_calibration_mode  # noqa: E402
 from helpers.gravity import (  # noqa: E402
     DEFAULT_RAW_PER_NM,
     MODEL_JOINT_NAMES,
     GravityModel,
+    default_groups,
     fit_model,
+    tool_group,
 )
 
 
@@ -91,13 +99,37 @@ def main():
     parser.add_argument(
         "--max-angle-error-deg", type=float, default=1.0,
         help="largest measured-target difference counted as steady")
+    parser.add_argument(
+        "--end-effector", choices=("auto", "on", "off"), default="auto",
+        help="hardware configuration; auto reads the calibration mode file")
+    parser.add_argument(
+        "--mode-file", type=Path, default=Path(CALIBRATION_MODE_FILE),
+        help="calibration mode marker written by arm_calibration_node")
     args = parser.parse_args()
+
+    if args.end_effector == "auto":
+        installed = read_calibration_mode(args.mode_file)
+        if installed is None:
+            installed = True
+            print(
+                f"warning: no calibration mode at {args.mode_file}; "
+                "assuming the end effector is installed")
+    else:
+        installed = args.end_effector == "on"
+    print(f"end effector: {'on' if installed else 'off'}")
 
     samples = load_samples(args.csv, args.max_angle_error_deg)
     if not samples:
         raise SystemExit(
             "no steady samples found; check ready/cur/tgt/tau columns")
-    seed = GravityModel.load(args.seed) if args.seed else None
+    if args.seed:
+        seed = GravityModel.load(args.seed)
+        if not installed:
+            # A seed may still carry the gripper geometry; the physical
+            # tool is wrist-only in this run.
+            seed.groups["tool"] = tool_group(False)
+    else:
+        seed = GravityModel(groups=default_groups(installed))
     model, report = fit_model(samples, seed=seed,
                               raw_per_nm=args.raw_per_nm)
     model.save(args.output)

@@ -58,6 +58,7 @@ def _make_node():
     node._arm_locked = 0
     node._arm_planar = False
     node._arm_zenith = False
+    node._arm_control_source = 0
     node.sent = []
     node._send = lambda packet: node.sent.append(dict(packet))
     return node
@@ -155,6 +156,33 @@ def test_refresh_sets_zenith_region_flag_without_a_zenith_action():
     flags = node._arm_encoders["arm_flags"]
     assert flags & (1 << 7)
     assert node._arm_status["arm_flags"] == flags
+
+
+def test_refresh_sets_typing_cobot_and_calibration_flag_bits():
+    for source, bit in (
+            (uplink.CONTROL_TYPING, 10),
+            (uplink.CONTROL_COBOT, 9),
+            (uplink.CONTROL_CALIBRATION, 11)):
+        node = _make_node()
+        node._arm_control_source = source
+
+        node._refresh_arm_state()
+
+        flags = node._arm_encoders["arm_flags"]
+        assert flags & (1 << bit)
+        assert node._arm_status["arm_flags"] == flags
+
+
+def test_refresh_clears_mode_flags_for_teleop():
+    node = _make_node()
+    node._arm_control_source = uplink.CONTROL_COBOT
+    node._refresh_arm_state()
+
+    node._arm_control_source = 1  # teleop
+    node._refresh_arm_state()
+
+    flags = node._arm_encoders["arm_flags"]
+    assert not flags & ((1 << 9) | (1 << 10) | (1 << 11))
 
 
 def test_refresh_sets_action_and_master_flag_bits():

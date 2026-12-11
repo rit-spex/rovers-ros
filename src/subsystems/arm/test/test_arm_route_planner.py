@@ -16,6 +16,7 @@ from helpers.arm_constants import (
     ARM_STATE_POSE_TOPIC,
     TELEOP_STALL_MESSAGE,
     ArmLimitMode,
+    DT,
     HOMING_TARGET,
     METERS_PER_INCH,
 )
@@ -125,8 +126,8 @@ def test_idle_cycle_publishes_nothing():
     """An unused planner must not keep a stale planner latch alive."""
     node = _make_node()
 
-    node._ArmRoutePlanner__update()
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
+    node._ArmRoutePlanner__update(DT)
 
     assert not node._ArmRoutePlanner__pose_publisher.messages
     assert node._ArmRoutePlanner__measured_pose_publisher.messages
@@ -186,7 +187,7 @@ def test_fresh_velocity_drives_the_teleop_reference():
     node = _make_node()
     _set_velocity(node, angular=(0.0, 0.0, 0.2))
 
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
 
     assert node._ArmRoutePlanner__arm.teleop_reference is not None
     assert node._ArmRoutePlanner__pose_publisher.messages
@@ -202,7 +203,7 @@ def test_teleop_passes_locks_to_the_controller():
     for _ in range(60):
         node._ArmRoutePlanner__measured = measured
         node._ArmRoutePlanner__velocity_at = time.monotonic()
-        node._ArmRoutePlanner__update()
+        node._ArmRoutePlanner__update(DT)
         measured = list(node._ArmRoutePlanner__arm.intent_angles())
         measured[1] = HOMING_TARGET[1]
 
@@ -215,21 +216,40 @@ def test_teleop_publishes_while_active_and_then_one_stop_pose():
     node = _make_node()
     _set_velocity(node, angular=(0.0, 0.0, 0.2))
 
-    node._ArmRoutePlanner__update()
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
+    node._ArmRoutePlanner__update(DT)
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == 2
 
     _set_velocity(node)
     for _ in range(200):
         if not node._ArmRoutePlanner__arm.teleop_motion_active:
             break
-        node._ArmRoutePlanner__update()
+        node._ArmRoutePlanner__update(DT)
     stopped = len(node._ArmRoutePlanner__pose_publisher.messages)
     assert stopped >= 2
 
-    node._ArmRoutePlanner__update()
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
+    node._ArmRoutePlanner__update(DT)
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == stopped
+
+
+def test_teleop_release_stops_well_inside_one_second():
+    """A forwarded zero must end the ramp within the operator's stop budget."""
+    node = _make_node()
+    _set_velocity(node, angular=(0.0, 0.0, 0.2))
+    for _ in range(30):
+        node._ArmRoutePlanner__update(DT)
+    assert node._ArmRoutePlanner__arm.teleop_motion_active
+
+    cycles = 0
+    while (node._ArmRoutePlanner__arm.teleop_motion_active
+           and cycles < int(1.0 / DT) + 1):
+        _set_velocity(node)  # master forwards a fresh zero every cycle
+        node._ArmRoutePlanner__update(DT)
+        cycles += 1
+
+    assert not node._ArmRoutePlanner__arm.teleop_motion_active
+    assert cycles * DT < 1.0
 
 
 def test_idle_input_clears_a_stalled_teleop_without_publishing():
@@ -237,7 +257,7 @@ def test_idle_input_clears_a_stalled_teleop_without_publishing():
     node._ArmRoutePlanner__arm._teleop_stalled = True
     _set_velocity(node)
 
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
 
     assert not node._ArmRoutePlanner__arm._teleop_stalled
     assert not node._ArmRoutePlanner__pose_publisher.messages
@@ -247,16 +267,16 @@ def test_stalled_teleop_publishes_the_hold_only_once():
     """A stalled stream stops publishing instead of holding every cycle."""
     node = _make_node()
     _set_velocity(node, angular=(0.0, 0.0, 0.2))
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == 1
 
     node._ArmRoutePlanner__arm._teleop_stalled = True
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
     stopped = len(node._ArmRoutePlanner__pose_publisher.messages)
     assert stopped == 2
 
-    node._ArmRoutePlanner__update()
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
+    node._ArmRoutePlanner__update(DT)
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == stopped
 
 
@@ -268,7 +288,7 @@ def test_teleop_stall_publishes_a_basestation_error():
     node._ArmRoutePlanner__arm.stall_events = 1
     _set_velocity(node)
 
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
 
     error = node._ArmRoutePlanner__error_publisher.messages[-1]
     assert ((error.data >> 8) & 0xFF) == 23
@@ -278,7 +298,7 @@ def test_teleop_stall_publishes_a_basestation_error():
 
     # A second stall episode must be a new event, not a suppressed repeat.
     node._ArmRoutePlanner__arm.stall_events = 1
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
 
     error = node._ArmRoutePlanner__error_publisher.messages[-1]
     assert error.data >> 16 == 2
@@ -291,22 +311,22 @@ def test_joint_drive_publishes_one_pose_after_input_returns_to_zero():
     node._ArmRoutePlanner__arm.set_joint_drive(True)
     _set_velocity(node, angular=(0.0, 0.0, 0.2))
 
-    node._ArmRoutePlanner__update()
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
+    node._ArmRoutePlanner__update(DT)
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == 2
 
     _set_velocity(node)
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
     stopped = len(node._ArmRoutePlanner__pose_publisher.messages)
     assert stopped == 3
 
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
     assert len(node._ArmRoutePlanner__pose_publisher.messages) == stopped
 
 
 def test_estop_pauses_intent_publication():
     node = _make_node()
     node._ArmRoutePlanner__on_estop_received(Bool(data=True))
-    node._ArmRoutePlanner__update()
+    node._ArmRoutePlanner__update(DT)
 
     assert not node._ArmRoutePlanner__pose_publisher.messages

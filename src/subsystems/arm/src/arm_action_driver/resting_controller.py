@@ -81,6 +81,9 @@ class RestingController:
         self.limits = [tuple(pair) for pair in limits]
         self.move_speed = float(move_speed)
         self.push_speed = float(push_speed)
+        # Per-cycle step.  The resting engine updates this from the driver's
+        # measured period; the controller and its helpers all use it.
+        self.dt = DT
         self.phase = self.PHASE_IDLE
         self.error = None
 
@@ -170,7 +173,7 @@ class RestingController:
         self._path_idx = 0
         self._path_max_steps = list(max_steps)
 
-    def update(self, angles, dt=DT, feedback_fresh=True, enabled=True):
+    def update(self, angles, feedback_fresh=True, enabled=True):
         """Advance one control cycle.
 
         Returns ``(target, max_step, events)`` for the driver.
@@ -178,7 +181,7 @@ class RestingController:
         if not self.active:
             return None, None, []
         events = []
-        self._phase_elapsed += dt
+        self._phase_elapsed += self.dt
 
         if self._reference is None:
             self._reference = [float(angle) for angle in angles]
@@ -210,18 +213,18 @@ class RestingController:
 
         if self.phase in (self.PHASE_CROUCH, self.PHASE_MOVE_OUT):
             target, max_step, phase_events = self._step_waypoint_move(
-                angles, dt, self.crouch)
+                angles, self.crouch)
             events.extend(phase_events)
             return target, max_step, events
 
         if self.phase in self._PUSH_PHASES:
-            target, max_step, phase_events = self._step_push(angles, dt)
+            target, max_step, phase_events = self._step_push(angles)
             events.extend(phase_events)
             return target, max_step, events
 
         if self.phase in (self.PHASE_BACKOFF_SHOULDER,
                           self.PHASE_BACKOFF_ELBOW):
-            target, max_step, phase_events = self._step_backoff(angles, dt)
+            target, max_step, phase_events = self._step_backoff(angles)
             events.extend(phase_events)
             return target, max_step, events
 
@@ -252,21 +255,21 @@ class RestingController:
         self._window = []
         self._phase_elapsed = 0.0
 
-    def _slow_target(self, joint, target, rate, dt):
+    def _slow_target(self, joint, target, rate):
         """Step one reference joint toward ``target`` at ``rate``."""
         lo, hi = self.limits[joint]
         clamped = max(lo, min(hi, float(target)))
         self._reference[joint] = _clamp_step(
-            clamped, self._reference[joint], lo, hi, rate * dt)
+            clamped, self._reference[joint], lo, hi, rate * self.dt)
         return list(self._reference)
 
-    def _step_push(self, angles, dt):
+    def _step_push(self, angles):
         """Step the pushed joint and run the stall/abort windowing."""
         joint = self._push_joint
         measured = float(angles[joint])
-        self._push_elapsed += dt
+        self._push_elapsed += self.dt
         self._window.append((self._push_elapsed, measured))
-        keep = RESTING_STALL_WINDOW_SEC + dt
+        keep = RESTING_STALL_WINDOW_SEC + self.dt
         while (self._window
                and self._push_elapsed - self._window[0][0] > keep):
             self._window.pop(0)
@@ -322,10 +325,10 @@ class RestingController:
                     return None, None, []
 
         target = self._slow_target(
-            joint, self._push_target, self.push_speed, dt)
-        return target, self.push_speed * dt, []
+            joint, self._push_target, self.push_speed)
+        return target, self.push_speed * self.dt, []
 
-    def _step_backoff(self, angles, dt):
+    def _step_backoff(self, angles):
         """Step to the backoff angle and hand over to the next phase."""
         joint = self._push_joint
         target = self._backoff_target
@@ -334,7 +337,7 @@ class RestingController:
                 f"Resting aborted: backoff timeout on joint {joint}")
             return None, None, ["abort:" + self.error]
 
-        result = self._slow_target(joint, target, self.push_speed, dt)
+        result = self._slow_target(joint, target, self.push_speed)
         if abs(wrap2pi(target - float(angles[joint]))) \
                 <= RESTING_PUSH_ARRIVE_TOL:
             if joint == SHOULDER:
@@ -343,9 +346,9 @@ class RestingController:
             else:
                 self.phase = self.PHASE_COLLAPSED
                 return None, None, ["torque_off"]
-        return result, self.push_speed * dt, []
+        return result, self.push_speed * self.dt, []
 
-    def _step_waypoint_move(self, angles, dt, goal):
+    def _step_waypoint_move(self, angles, goal):
         """Step the internal reference toward the crouch/restore goal."""
         tol = WAYPOINT_TOL
         if self._phase_elapsed >= RESTING_MOVE_TIMEOUT_SEC:
@@ -358,7 +361,7 @@ class RestingController:
 
         if self._reference is None:
             self._reference = [float(angle) for angle in angles]
-        max_step = self.move_speed * dt
+        max_step = self.move_speed * self.dt
         for index in range(len(self._reference)):
             low, high = self.limits[index]
             self._reference[index] = _clamp_step(

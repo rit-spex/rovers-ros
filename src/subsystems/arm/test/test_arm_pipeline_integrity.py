@@ -77,11 +77,15 @@ from helpers.arm_constants import (  # noqa: E402
 )
 
 SPIN_STEP_SEC = 0.01
-FEEDBACK_PERIOD_SEC = 0.05
+FEEDBACK_PERIOD_SEC = DT
 # One control cycle of travel is allowed when a lock hold arrives one
 # sample late.  A stiff, non-backdriven drive cannot move a locked joint
 # more than this.
 HOLD_STEP_TOL_RAD = max(ARM_MOTOR_MAX_ANG_VEL) * DT + 1e-6
+# A bounded target that changes by less than this is numerical/measurement
+# noise, not a direction reversal.  Without it a sub-microradian wiggle can
+# flip the tracked direction and make the next real step look like a bounce.
+REVERSAL_EPS_RAD = 1e-6
 ELBOW = int(ArmJoint.ELBOW)
 
 
@@ -366,9 +370,9 @@ def _check_no_reversals(rig, label):
                 tracker[index] = state
             if state["last"] is not None:
                 delta = value - state["last"]
-                if abs(delta) > 1e-9:
+                if abs(delta) > REVERSAL_EPS_RAD:
                     if (state["dir"] is not None
-                            and delta * state["dir"] < -1e-12):
+                            and delta * state["dir"] < -REVERSAL_EPS_RAD):
                         assert False, (
                             f"[{label}] joint {ARM_JOINT_NAMES[index]} "
                             f"bounced {math.degrees(state['last']):.3f} -> "

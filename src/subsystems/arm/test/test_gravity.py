@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from helpers.gravity import GravityModel, fit_model
+from helpers.gravity import GravityModel, fit_model, tool_group
 
 
 HOME = [0.0, math.pi / 4, -math.pi / 4, 0.0, 0.0]
@@ -55,6 +55,18 @@ def test_model_yaml_round_trip(tmp_path):
     assert loaded.shoulder_scales["upper"] == pytest.approx(0.9)
     assert loaded.bias_raw["elbow"] == pytest.approx(-12.5)
     assert loaded.raw_per_nm == pytest.approx(model.raw_per_nm)
+
+
+def test_wrist_only_tool_group_drops_the_gripper_mass():
+    """Removing the end effector leaves the wrist mass at the wrist bend."""
+    installed = tool_group(True)
+    removed = tool_group(False)
+
+    assert removed.name == installed.name == "tool"
+    assert removed.mass_kg == pytest.approx(0.55)
+    assert removed.tool_distance_m == pytest.approx(0.015)
+    assert removed.mass_kg < installed.mass_kg
+    assert removed.tool_distance_m < installed.tool_distance_m
 
 
 def test_missing_model_file_falls_back_to_the_cad_seed(tmp_path):

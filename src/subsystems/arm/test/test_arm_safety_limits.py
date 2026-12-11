@@ -167,9 +167,9 @@ def test_enforcer_locked_joint_holds_a_fixed_captured_angle():
     third = enforcer.enforce(
         target, measured,
         [(-math.pi, math.pi)] * 5, unlocked, requested_speed=1.0)
-    first_step = SAFETY_MAX_ACCEL_RAD_S2[3] * 0.05 * 0.05
+    first_step = SAFETY_MAX_ACCEL_RAD_S2[3] * DT * DT
     assert third[3] == pytest.approx(0.3 - first_step)
-    assert abs(third[3] - 0.3) < ARM_MOTOR_MAX_ANG_VEL[3] * 0.05
+    assert abs(third[3] - 0.3) < ARM_MOTOR_MAX_ANG_VEL[3] * DT
 
 
 def test_enforcer_unlock_resumes_from_the_held_angle():
@@ -198,7 +198,7 @@ def test_enforcer_unlock_resumes_from_the_held_angle():
     first = enforcer.enforce(
         target, measured, limits, [False] * 5,
         requested_speed=0.0)
-    assert first[1] <= ARM_MOTOR_MAX_ANG_VEL[1] * 0.05 + 1e-9
+    assert first[1] <= ARM_MOTOR_MAX_ANG_VEL[1] * DT + 1e-9
     assert first[1] < command
 
 
@@ -211,7 +211,7 @@ def test_enforcer_uses_the_requested_speed_cap():
         [(-math.pi, math.pi)] * 5, [False] * 5,
         requested_speed=0.1)
 
-    assert 0.0 < result[1] <= 0.1 * 0.05 + 1e-9
+    assert 0.0 < result[1] <= 0.1 * DT + 1e-9
 
 
 def test_limit_speed_scale_ramps_down_over_the_last_five_degrees():
@@ -265,7 +265,7 @@ def test_enforcer_ramps_planner_intent_from_measured():
         [(-math.pi, math.pi)] * 5, [False] * 5, requested_speed=0.0)
 
     assert 0.0 < result[1] < 1.0
-    assert result[1] <= ARM_MOTOR_MAX_ANG_VEL[1] * 0.05 + 1e-9
+    assert result[1] <= ARM_MOTOR_MAX_ANG_VEL[1] * DT + 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +352,7 @@ def test_gate_uses_the_requested_pose_speed():
     node._ArmSafetyLimitsNode__update()
 
     published = _published_targets(node)
-    assert 0.0 < published["shoulder"] <= 0.1 * 0.05 + 1e-9
+    assert 0.0 < published["shoulder"] <= 0.1 * DT + 1e-9
 
 
 def test_planner_limits_come_from_the_master_limit_mode():
@@ -530,7 +530,7 @@ def test_mode_change_clamps_a_joint_that_is_actually_commanded_to_move():
     # step toward the newly commanded target.
     assert published["shoulder"] >= math.radians(2.0)
     assert published["shoulder"] <= (
-        math.radians(2.0) + ARM_MOTOR_MAX_ANG_VEL[1] * 0.05 + 1e-9)
+        math.radians(2.0) + ARM_MOTOR_MAX_ANG_VEL[1] * DT + 1e-9)
 
 
 def test_mode_change_never_clamps_a_locked_joint():

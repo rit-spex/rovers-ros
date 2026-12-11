@@ -161,9 +161,8 @@ class ArmActionDriverNode(Node):
 
         self._create_interfaces()
         self.create_timer(DT, self._update)
-        # The control ramp advances at DT (20 Hz).  Republishing the current
-        # setpoint faster keeps the output comfortably above the required
-        # 20 Hz even when the executor is busy; it never changes the motion.
+        # Keep a slow setpoint refresh between control ticks for late
+        # subscribers; it never changes the motion.
         self.create_timer(
             1.0 / max(1.0, ACTION_OUTPUT_RATE_HZ),
             self._republish_setpoint)
@@ -478,9 +477,17 @@ class ArmActionDriverNode(Node):
     # Control cycle
     # ------------------------------------------------------------------
 
-    def _update(self):
+    def _update(self, dt=None):
         """Run one control cycle: latches, adoption, and action stepping."""
         now = time.monotonic()
+        last = getattr(self, "_last_update_at", now)
+        self._last_update_at = now
+        if dt is None:
+            dt = now - last
+        dt = max(1e-4, min(0.1, float(dt)))
+        # Both engines read the same measured period from the driver.
+        self.move.dt = dt
+        self.resting_engine.dt = dt
         self.latches.update(now)
 
         if not self.estop and self.active != ACTION_ACTIVE_IDLE \
@@ -559,9 +566,9 @@ class ArmActionDriverNode(Node):
         """Republish the current setpoint between control ticks.
 
         While an action owns the arm, resend the exact pose and speed cap
-        this driver last published.  This keeps the output stream above the
-        required 20 Hz without advancing the ramp, so it cannot change the
-        motion or the requested speed.
+        this driver last published.  This keeps the target stream alive
+        between control ticks without advancing the ramp, so it cannot
+        change the motion or the requested speed.
         """
         if self.active == ACTION_ACTIVE_IDLE or not self.ready:
             return

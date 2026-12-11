@@ -31,6 +31,9 @@ class RestingEngine:
             crouch=config.crouch_target,
             move_speed=ACTION_MOVE_SPEED_RAD_S,
             push_speed=RESTING_PUSH_RATE)
+        # Control period for the state machine and output ramp; the driver
+        # updates it from the measured tick period each cycle.
+        self.dt = DT
 
     def begin(self, config, command=None, adopted=False):
         """Start the resting collapse/restore engine."""
@@ -105,13 +108,14 @@ class RestingEngine:
         """Advance the resting state machine by one control cycle."""
         host = self.host
         controller = self.controller
+        controller.dt = self.dt
         now = time.monotonic()
         fresh = [
             now - received_at <= RESTING_FEEDBACK_TIMEOUT_SEC
             for received_at in host.measured_at
         ]
         target, max_step, events = controller.update(
-            host.measured, DT, feedback_fresh=fresh, enabled=host.enabled)
+            host.measured, feedback_fresh=fresh, enabled=host.enabled)
         for event in events:
             self.handle_event(config, event)
 
@@ -126,7 +130,8 @@ class RestingEngine:
             if max_step is not None:
                 steps = (max_step if isinstance(max_step, (list, tuple))
                          else [max_step])
-                speed = min(speed, max(float(step) for step in steps) / DT)
+                speed = min(
+                    speed, max(float(step) for step in steps) / self.dt)
             host.publish_pose(target, speed)
 
         if controller.phase == controller.PHASE_DONE:

@@ -102,6 +102,11 @@ class RoverArmController:
         self.planar = False
         self.flipped = False
         self.last_failure: str | None = None
+        # Control period used by the per-cycle ramps.  The node updates this
+        # from its measured tick period; keeping it on the controller means
+        # every ramp/teleop call shares the same value without threading it
+        # through each signature.
+        self.dt = DT
 
         self._initialized = False
         self._angles: list[float] | None = None
@@ -653,14 +658,14 @@ class RoverArmController:
             for index, angle in enumerate(command)
         ]
 
-    def update_teleop(self, velocity, locked=None, dt=DT):
+    def update_teleop(self, velocity, locked=None):
         """Advance the rate-limited teleop reference by one control cycle.
 
-        ``locked`` mirrors the master's effective lock set for planning.
-        Locked joints are held at the measured angle in the internal
-        reference as well as in the published intent, so safety's intended
-        hold is not reported as a tracking stall.  Enforcement still belongs
-        to the safety limits node.
+        The step size comes from ``self.dt``.  ``locked`` mirrors the
+        master's effective lock set for planning.  Locked joints are held at
+        the measured angle in the internal reference as well as in the
+        published intent, so safety's intended hold is not reported as a
+        tracking stall.  Enforcement still belongs to the safety limits node.
         """
         if not self.initialized or self._angles is None:
             return False
@@ -710,7 +715,7 @@ class RoverArmController:
         accel_all = linear + angular
         decel_all = decel + angular
         self.teleop_velocity = [
-            self._ramp_component(v, t, accel_all[i], decel_all[i], dt)
+            self._ramp_component(v, t, accel_all[i], decel_all[i], self.dt)
             for i, (v, t) in enumerate(zip(self.teleop_velocity, target))
         ]
         if (all(abs(v) <= TELEOP_STOP_EPSILON
@@ -737,17 +742,17 @@ class RoverArmController:
         if self.flipped:
             yaw = -yaw
         dx, dy = self._rotate_planar(
-            self.teleop_velocity[0] * dt,
-            self.teleop_velocity[1] * dt,
+            self.teleop_velocity[0] * self.dt,
+            self.teleop_velocity[1] * self.dt,
             yaw,
         )
         desired = frame.apply_delta({
             "dx": dx,
             "dy": dy,
-            "dz": self.teleop_velocity[2] * dt,
-            "drx": self.teleop_velocity[3] * dt,
-            "dry": self.teleop_velocity[4] * dt,
-            "drz": self.teleop_velocity[5] * dt,
+            "dz": self.teleop_velocity[2] * self.dt,
+            "drx": self.teleop_velocity[3] * self.dt,
+            "dry": self.teleop_velocity[4] * self.dt,
+            "drz": self.teleop_velocity[5] * self.dt,
         })
         desired = self._clamp_target(desired)
         if self._position_blocked(desired.position()):
@@ -770,7 +775,7 @@ class RoverArmController:
 
         command = self.teleop_ramp.step(
             ik_target, measured, limits, lock_flags, list(measured),
-            self.max_ang_vel, dt)
+            self.max_ang_vel, self.dt)
         if command is None:
             self.teleop_velocity = [0.0] * 6
             self.teleop_joint_velocity = [0.0] * len(
@@ -870,6 +875,12 @@ class ArmRoutePlanner(Node):
         # Zero lets safety use each joint's own motor cap.  A scalar cap here
         # would throttle fast joints to the slowest joint in the arm.
         self.__max_joint_speed = 0.0
+        # Ramp/integration steps use the measured period, not the nominal DT,
+        # so a late timer cycle does not command a short step and then a long
+        # catch-up step.  The value is published to the controller once per
+        # tick rather than threaded through every method.
+        self.__last_update_at = time.monotonic()
+        self.__dt = DT
 
         self.__pose_publisher = self.create_publisher(
             ArmJointsPose, ARM_JOINTS_REQUEST_TOPIC, 10)
@@ -1037,12 +1048,12 @@ class ArmRoutePlanner(Node):
             return None
         velocity = self.__teleop_velocity()
         return {
-            "dx": velocity[0] * DT,
-            "dy": velocity[1] * DT,
-            "dz": velocity[2] * DT,
-            "drx": velocity[3] * DT,
-            "dry": velocity[4] * DT,
-            "drz": velocity[5] * DT,
+            "dx": velocity[0] * self.__dt,
+            "dy": velocity[1] * self.__dt,
+            "dz": velocity[2] * self.__dt,
+            "drx": velocity[3] * self.__dt,
+            "dry": velocity[4] * self.__dt,
+            "drz": velocity[5] * self.__dt,
         }
 
     def __hold(self):
@@ -1053,8 +1064,16 @@ class ArmRoutePlanner(Node):
         if self.__arm.hold() and self.__feedback_ready():
             self.__publish_intent()
 
-    def __update(self):
+    def __update(self, dt=None):
         """Run one planner control cycle."""
+        now = time.monotonic()
+        last = getattr(self, "_ArmRoutePlanner__last_update_at", now)
+        self.__last_update_at = now
+        if dt is None:
+            dt = now - last
+        dt = max(1e-4, min(0.1, float(dt)))
+        self.__dt = dt
+        self.__arm.dt = dt
         if self.__feedback_ready():
             self.__publish_measured_pose()
         if self.__estop or not self.__feedback_ready():

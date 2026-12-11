@@ -230,7 +230,7 @@ route-planner mode and does not depend on the SpaceMouse.
   `arm_safety_limits` to create the trajectory.
 - MUST publish `ArmJointsPose` with `source = "action_driver"` on
   `/ARM/JOINTS/REQUEST` while an action is moving.
-- MUST publish moving setpoints at 20 Hz or faster.
+- MUST publish moving setpoints at the arm control rate.
 - A `home_joint:<n>` command MUST move only joint `n`. Every other joint MUST
   be held at its measured angle for the action, never at a stale action
   setpoint.
@@ -280,7 +280,7 @@ On release, cancel, or preemption:
   according to the action's semantics.
 
 This intentionally relaxes the older "continue publishing the last setpoint
-at 20 Hz while static" requirement. The 20 Hz requirement applies while the
+while static" requirement. The control-rate requirement applies while the
 action is moving.
 
 ### 4.5 Resting contract
@@ -449,6 +449,14 @@ final defense-in-depth layer, not a policy owner.
 - MUST NOT publish joint targets or poses.
 - MUST zero stale axes.
 - MUST NOT know about limit modes, locks, or action state.
+
+Teleop is the manual override. A nonzero teleop sample is an implicit
+ownership request: the arm master MUST grant TELEOP, cancel an active action,
+and drop any latched co-bot, calibration, typing, or auto pose before
+forwarding the velocity. Zero samples are idle input and MUST NOT change
+ownership. While teleop owns the arm, the master MUST still forward zero
+samples so the planner receives the release immediately; dropping them makes
+the planner coast until its velocity timeout.
 
 ### 7.2 Planner / typing / future pose producers
 
