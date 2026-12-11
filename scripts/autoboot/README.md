@@ -84,6 +84,13 @@ run interactively; otherwise it prints the `systemctl stop` command and
 refuses to start a second stack. Set `ROVER_ALLOW_DUPLICATE_LAUNCH=1` only
 when a duplicate is deliberate.
 
+The stop request is non-blocking. `source.sh --run` immediately runs
+`scripts/stop_stack.sh` to terminate the rover processes, so it does not wait
+for systemd's default 90-second stop timeout. The installed unit also uses
+`KillSignal=SIGINT` and `TimeoutStopSec=15`, so a manual
+`sudo systemctl stop rovers-autoboot.service` stays bounded as well.
+Re-run `install.sh` after updating the unit template.
+
 Stop the service yourself if you prefer:
 
 ```bash

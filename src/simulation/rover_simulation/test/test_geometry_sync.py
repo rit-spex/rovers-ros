@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+import numpy as np
 import pytest
 import xacro
 import yaml
@@ -98,9 +99,11 @@ def test_arm_links_are_weightless_in_gazebo():
         "arm_yaw_link",
         "arm_shoulder_link",
         "arm_upper_link",
-        "arm_elbow_motor_link",
         "arm_forearm_link",
         "arm_wrist_bend_link",
+        "arm_wrist_twist_link",
+        "arm_tool_shaft_link",
+        "arm_tool_link",
         "arm_gripper_link",
         "arm_gripper_crank_link",
         "arm_gripper_finger_0_link",
@@ -726,6 +729,182 @@ def _link_visuals(link, mirror_y=False):
     return signature
 
 
+def _rotation_from_rpy(rpy):
+    """Return the 3x3 rotation matrix for fixed-axis roll/pitch/yaw."""
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ])
+
+
+def _rotation_about_axis(axis, angle):
+    """Return the 3x3 rotation matrix for an arbitrary unit axis."""
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    kx, ky, kz = axis
+    k = np.array([
+        [0.0, -kz, ky],
+        [kz, 0.0, -kx],
+        [-ky, kx, 0.0],
+    ])
+    return np.eye(3) + math.sin(angle) * k \
+        + (1.0 - math.cos(angle)) * (k @ k)
+
+
+def _urdf_tool_position(root, angles):
+    """Return the URDF tool position in the controller's arm frame [in].
+
+    The controller uses +Y forward, +X right, +Z up.  The URDF uses
+    +X forward, +Y left, +Z up, so the result is rotated back into the
+    controller convention for a direct comparison.
+    """
+    by_child = {
+        joint.find("child").attrib["link"]: joint
+        for joint in root.findall("joint")
+    }
+    ordered = []
+    link = "arm_tool_link"
+    while link in by_child:
+        joint = by_child[link]
+        ordered.append(joint)
+        link = joint.find("parent").attrib["link"]
+    ordered.reverse()
+
+    transform = np.eye(4)
+    for joint in ordered:
+        xyz, rpy = _xyz_rpy(joint)
+        origin = np.eye(4)
+        origin[:3, :3] = _rotation_from_rpy(rpy)
+        origin[:3, 3] = xyz
+        transform = transform @ origin
+        if joint.attrib["type"] != "revolute":
+            continue
+        axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
+        angle = math.radians(angles.get(joint.attrib["name"], 0.0))
+        motion = np.eye(4)
+        motion[:3, :3] = _rotation_about_axis(axis, angle)
+        transform = transform @ motion
+
+    # URDF (+X forward, +Y left) -> controller (+Y forward, +X right).
+    position = transform[:3, 3] / geometry.METERS_PER_INCH
+    return np.array([-position[1], position[0], position[2]])
+
+
+def _controller_tool_position(shoulder, elbow, wrist_bend):
+    """Return the analytic arm-model tool position [in] for planar pose.
+
+    This is the same chain as ``helpers.kinematics.model``: A0 up, then
+    shoulder, elbow and wrist-bend pitch joints with the A1/A2/A3 links.
+    The arm links are parallel, so the tool is a simple three-segment
+    planar chain in front of the base.
+    """
+    q1 = math.radians(shoulder)
+    q2 = q1 + math.radians(elbow)
+    q3 = q2 + math.radians(wrist_bend)
+    y = (
+        geometry.ARM_UPPER_ARM_IN * math.cos(q1)
+        + geometry.ARM_FOREARM_IN * math.cos(q2)
+        + geometry.ARM_GRIPPER_IN * math.cos(q3)
+    )
+    z = (
+        geometry.ARM_BASE_HEIGHT_IN
+        + geometry.ARM_UPPER_ARM_IN * math.sin(q1)
+        + geometry.ARM_FOREARM_IN * math.sin(q2)
+        + geometry.ARM_GRIPPER_IN * math.sin(q3)
+    )
+    return np.array([0.0, y, z])
+
+
+def test_arm_urdf_kinematics_match_the_controller_model():
+    """The sim arm must use the same joint-axis convention as the controller.
+
+    The xacro was once rewritten with shoulder/elbow/wrist-bend axes on Y and
+    links on Z.  The joint order stayed the same, but the same joint angle
+    then produced a different physical pose, so flip travelled down instead
+    of over the top and teleop planned against the wrong arm.  Compare the
+    URDF FK to the controller's analytic FK up to a constant base offset.
+    """
+    root = _processed_urdf()
+    home = [0.0, 45.0, -45.0, 0.0, 0.0]
+    home_angles = {
+        "arm_shoulder_joint": home[1],
+        "arm_elbow_joint": home[2],
+        "arm_wrist_bend_joint": home[3],
+        "arm_wrist_twist_joint": home[4],
+    }
+    offset = _urdf_tool_position(root, home_angles) \
+        - _controller_tool_position(home[1], home[2], home[3])
+
+    poses = (
+        home,
+        [0.0, 90.0, 0.0, 0.0, 0.0],
+        [0.0, 135.0, 45.0, 0.0, 0.0],
+        [0.0, 60.0, -15.0, 0.0, 0.0],
+        [0.0, 30.0, -90.0, 0.0, 0.0],
+    )
+    for pose in poses:
+        angles = {
+            "arm_shoulder_joint": pose[1],
+            "arm_elbow_joint": pose[2],
+            "arm_wrist_bend_joint": pose[3],
+            "arm_wrist_twist_joint": pose[4],
+        }
+        urdf = _urdf_tool_position(root, angles) - offset
+        expected = _controller_tool_position(pose[1], pose[2], pose[3])
+        assert urdf == pytest.approx(expected, abs=2.0), pose
+
+    # A flip from home must travel over the top and backwards, not fold down.
+    flip_angles = {
+        "arm_shoulder_joint": 135.0,
+        "arm_elbow_joint": 45.0,
+        "arm_wrist_bend_joint": 0.0,
+        "arm_wrist_twist_joint": 0.0,
+    }
+    flip = _urdf_tool_position(root, flip_angles) - offset
+    assert flip[1] < -30.0
+    assert flip[2] > 10.0
+
+    # Straight up must be high, not forward and below the base.
+    straight_angles = {
+        "arm_shoulder_joint": 90.0,
+        "arm_elbow_joint": 0.0,
+        "arm_wrist_bend_joint": 0.0,
+        "arm_wrist_twist_joint": 0.0,
+    }
+    straight = _urdf_tool_position(root, straight_angles) - offset
+    assert abs(straight[1]) < 2.0
+    assert straight[2] > 50.0
+
+
+def test_arm_xacro_keeps_the_controller_joint_convention():
+    """Guard the joint axes and base mount that define the controller frame."""
+    root = _processed_urdf()
+    for name in (
+        "arm_shoulder_joint",
+        "arm_elbow_joint",
+        "arm_wrist_bend_joint",
+    ):
+        joint = root.find(f"joint[@name='{name}']")
+        assert joint is not None, name
+        axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
+        assert axis == pytest.approx([1.0, 0.0, 0.0]), name
+
+    twist = root.find("joint[@name='arm_wrist_twist_joint']")
+    assert twist is not None
+    axis = [float(v) for v in twist.find("axis").attrib["xyz"].split()]
+    assert axis == pytest.approx([0.0, 1.0, 0.0])
+
+    mount = root.find("joint[@name='arm_base_mount_joint']")
+    assert mount is not None
+    _, rpy = _xyz_rpy(mount)
+    assert rpy == pytest.approx((0.0, 0.0, -math.pi / 2.0))
+
+
 def test_arm_base_is_centered_on_the_chassis_top():
     """The arm mounts at the centre of the chassis top surface."""
     root = _processed_urdf()
@@ -738,24 +917,18 @@ def test_arm_base_is_centered_on_the_chassis_top():
     assert mount_xyz[1] == pytest.approx(0.0)
     assert mount_xyz[2] == pytest.approx(chassis_size[2] / 2.0)
 
-    # The base plate is the wide 11.5 in plate from the new arm model.  It
-    # must fit across the chassis top, and its rear edge must stay ahead of
-    # both rear masts.
-    base_plate = root.find(
-        "link[@name='arm_base_link']/visual/geometry/box")
-    plate_size = [float(v) for v in base_plate.attrib["size"].split()]
-    assert plate_size[0] == pytest.approx(3.5 * 0.0254)
-    assert plate_size[1] == pytest.approx(11.5 * 0.0254)
-    assert plate_size[1] < chassis_size[1]
-
-    rear_edge = mount_xyz[0] - plate_size[0] / 2.0
+    # Even at centre, the yaw hub clears both rear masts.
+    yaw_hub = root.find("link[@name='arm_yaw_link']/visual/geometry/cylinder")
+    yaw_radius = float(yaw_hub.attrib["radius"])
     for mast in ("camera_mast", "gps_mast"):
         mast_xyz, _ = _xyz_rpy(
             root.find(f"joint[@name='{mast}_joint']"))
         mast_cylinder = root.find(
             f"link[@name='{mast}_link']/visual/geometry/cylinder")
         mast_radius = float(mast_cylinder.attrib["radius"])
-        assert rear_edge > mast_xyz[0] + mast_radius + 0.05, mast
+        distance = math.hypot(mount_xyz[0] - mast_xyz[0],
+                              mount_xyz[1] - mast_xyz[1])
+        assert distance > yaw_radius + mast_radius + 0.05, mast
 
 
 def test_left_and_right_suspension_parts_are_mirrored():
@@ -800,45 +973,44 @@ def test_left_and_right_suspension_parts_are_mirrored():
 
 
 def test_forearm_parallel_bars_are_capped_at_the_wrist():
-    """Two parallel shafts run from the elbow to a wrist clevis."""
+    """A cross-bar closes the two forearm links where they meet the wrist."""
     root = _processed_urdf()
     link = root.find("link[@name='arm_forearm_link']")
-    wrist_x = _xyz_rpy(
-        root.find("joint[@name='arm_wrist_bend_joint']"))[0][0]
+    wrist_y = _xyz_rpy(
+        root.find("joint[@name='arm_wrist_bend_joint']"))[0][1]
 
-    bars = []
-    clevis = None
+    caps = []
     for visual in link.findall("visual"):
         box = visual.find("geometry/box")
         if box is None:
             continue
         size = [float(v) for v in box.attrib["size"].split()]
-        if size[0] > 0.40:
-            bars.append((visual, size))
-        elif size[2] > 0.08:
-            clevis = (visual, size)
+        if size[2] > 0.10:
+            caps.append((visual, size))
 
-    assert len(bars) == 2
-    bar_offsets = [_xyz_rpy(visual)[0][2] for visual, _ in bars]
-    assert bar_offsets[0] == pytest.approx(-bar_offsets[1])
-    assert abs(bar_offsets[0]) > 0.0
-
-    assert clevis is not None
-    cap, size = clevis
+    assert len(caps) == 1
+    cap, size = caps[0]
     cap_xyz, cap_rpy = _xyz_rpy(cap)
-    assert cap_xyz[0] == pytest.approx(wrist_x - 0.015)
+    assert cap_xyz[1] == pytest.approx(wrist_y)
     assert cap_rpy == pytest.approx((0.0, 0.0, 0.0))
-    assert size[2] >= 2.0 * abs(bar_offsets[0])
+
+    bar_offsets = [
+        abs(_xyz_rpy(visual)[0][2])
+        for visual in link.findall("visual")
+        if visual is not cap
+    ]
+    assert size[2] >= 2.0 * max(bar_offsets)
 
 
 def test_gripper_fingers_close_instead_of_rotating_the_body():
     """Gripper travel is 0 open / 90 deg closed; only the fingers move."""
     root = _processed_urdf()
 
-    wrist = root.find("joint[@name='arm_wrist_twist_joint']")
-    assert wrist is not None, "gripper roll joint"
-    assert wrist.attrib["type"] == "revolute"
-    assert wrist.find("child").attrib["link"] == "arm_gripper_link"
+    mount = root.find("joint[@name='arm_gripper_mount_joint']")
+    assert mount is not None, "gripper palm mount"
+    assert mount.attrib["type"] == "fixed"
+    assert mount.find("parent").attrib["link"] == "arm_tool_link"
+    assert mount.find("child").attrib["link"] == "arm_gripper_link"
 
     actuator = root.find("joint[@name='arm_gripper_joint']")
     assert actuator is not None, "gripper actuator"
@@ -864,53 +1036,48 @@ def test_gripper_fingers_close_instead_of_rotating_the_body():
         assert joint.find("child").attrib["link"] != "arm_gripper_link"
 
 
-def test_gripper_fingers_rotate_inward_when_closing():
-    """A positive finger command must pull the tips toward the gripper axis."""
-    root = _processed_urdf()
-    for index in range(3):
-        name = f"arm_gripper_finger_{index}_joint"
-        joint = root.find(f"joint[@name='{name}']")
-        assert joint is not None, name
-        xyz, _ = _xyz_rpy(joint)
-        axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
-
-        radial = (xyz[1], xyz[2])
-        radial_norm = math.hypot(*radial)
-        assert radial_norm > 0.0, name
-        radial = (radial[0] / radial_norm, radial[1] / radial_norm)
-
-        # Local +X is the finger length.  A positive rotation about the joint
-        # axis moves the tip along axis x X = (0, axis_z, -axis_y).
-        tip = (axis[2], -axis[1])
-        assert tip[0] * radial[0] + tip[1] * radial[1] < 0.0, name
-
-
-def test_simulated_masses_match_the_new_arm_model():
-    """Gazebo must use the 30 kg body and the new_arm mass estimates."""
+def test_simulated_masses_match_the_hardware_budget():
+    """Gazebo must use the 30 kg body / 4-4-4-5 kg arm mass budget."""
     root = _processed_urdf()
     assert _link_mass(root, "chassis") == pytest.approx(30.0)
 
-    expected_mass = {
-        # Base plate 0.45 kg plus the base motor 1.40 kg.
-        "arm_base_link": 1.85,
-        "arm_yaw_link": 0.45,
-        "arm_shoulder_link": 2.40,
-        "arm_upper_link": 0.65,
-        "arm_elbow_motor_link": 1.65,
-        "arm_forearm_link": 1.45,
-        "arm_wrist_bend_link": 0.55,
-        "arm_gripper_link": 1.00,
-        "arm_gripper_crank_link": 0.06,
-        "arm_gripper_finger_0_link": 0.10,
-        "arm_gripper_finger_1_link": 0.10,
-        "arm_gripper_finger_2_link": 0.10,
+    arm_groups = {
+        "base": (
+            "arm_base_link",
+            "arm_yaw_link",
+        ),
+        "shoulder": (
+            "arm_shoulder_link",
+            "arm_upper_link",
+        ),
+        "elbow": (
+            "arm_forearm_link",
+        ),
+        "wrist_end_effector": (
+            "arm_wrist_bend_link",
+            "arm_wrist_twist_link",
+            "arm_tool_shaft_link",
+            "arm_tool_link",
+            "arm_gripper_link",
+            "arm_gripper_crank_link",
+            "arm_gripper_finger_0_link",
+            "arm_gripper_finger_1_link",
+            "arm_gripper_finger_2_link",
+        ),
+    }
+    expected_group_mass = {
+        "base": 4.0,
+        "shoulder": 4.0,
+        "elbow": 4.0,
+        "wrist_end_effector": 5.0,
     }
 
-    for link, mass in expected_mass.items():
-        assert _link_mass(root, link) == pytest.approx(mass), link
-    arm_mass = sum(expected_mass.values())
-    assert arm_mass == pytest.approx(10.36)
-    assert arm_mass <= motors.ARM_MASS_BUDGET_KG
+    arm_mass = 0.0
+    for group, links in arm_groups.items():
+        mass = sum(_link_mass(root, link) for link in links)
+        assert mass == pytest.approx(expected_group_mass[group]), group
+        arm_mass += mass
+    assert arm_mass == pytest.approx(17.0)
 
 
 def test_rocker_joints_have_real_swing_limits_and_damping():

@@ -641,17 +641,19 @@ if [ "$_source_run" = "1" ]; then
             || return 0
         echo "[+] Stopping rovers-autoboot.service (unit stays enabled)..."
         if [ "$(id -u 2>/dev/null)" = "0" ]; then
-            if systemctl stop rovers-autoboot.service; then
+            if systemctl stop --no-block rovers-autoboot.service; then
                 _source_stopped_autoboot=1
                 return 0
             fi
         elif command -v sudo >/dev/null 2>&1; then
-            if sudo -n systemctl stop rovers-autoboot.service 2>/dev/null; then
+            if sudo -n systemctl stop --no-block \
+                    rovers-autoboot.service 2>/dev/null; then
                 _source_stopped_autoboot=1
                 return 0
             fi
             if [ -t 0 ] || [ -t 2 ]; then
-                if sudo systemctl stop rovers-autoboot.service; then
+                if sudo systemctl stop --no-block \
+                        rovers-autoboot.service; then
                     _source_stopped_autoboot=1
                     return 0
                 fi

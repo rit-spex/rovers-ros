@@ -31,6 +31,7 @@ from std_msgs.msg import Bool, Float32, Float64MultiArray
 
 from helpers.arm_constants import (
     ARM_ENABLED_TOPIC,
+    ARM_HARDWARE_ARMED_TOPIC,
     ARM_JOINTS,
     ARM_MOTOR_PARAMS,
     ARM_TORQUE_ENABLED_TOPIC,
@@ -38,6 +39,7 @@ from helpers.arm_constants import (
     ArmJoint,
     CURRENT_ANGLE_TOPICS,
     CURRENT_VELOCITY_TOPICS,
+    DT,
     ESTOP_TOPIC,
     HOMING_TARGET,
     PRIMARY_JOINT_NAMES,
@@ -51,7 +53,7 @@ from helpers.gravity import GravityModel
 # The simulated arm is kinematic.  Commands are forwarded directly and the
 # published current angle is the commanded target; there is no arm PID.
 LIMIT_TOLERANCE_RAD = 1e-4
-TICK_PERIOD_SEC = 1.0 / 30.0
+TICK_PERIOD_SEC = DT
 
 # Joint order is the same as rover_simulation/config/my_controllers.yaml.
 GAZEBO_JOINTS = [
@@ -227,6 +229,8 @@ class ArmSimNode(Node):
         }
         self.__torque_state_publisher = self.create_publisher(
             Bool, ARM_TORQUE_STATE_TOPIC, 10)
+        self.__armed_publisher = self.create_publisher(
+            Bool, ARM_HARDWARE_ARMED_TOPIC, 10)
         # The shared Gazebo joint-state bus carries wheels and arm joints.
         # Republish the arm-only view so simulation tooling can consume the
         # arm plant state without filtering the shared bus itself.
@@ -262,10 +266,10 @@ class ArmSimNode(Node):
             )
 
         self.create_timer(TICK_PERIOD_SEC, self.__tick)
-        # Match the real hardware: republish the level for late subscribers.
+        # Match the real hardware: republish the levels for late subscribers.
         self.create_timer(
-            TORQUE_STATE_REFRESH_SEC, self.__publish_torque_state)
-        self.__publish_torque_state()
+            TORQUE_STATE_REFRESH_SEC, self.__publish_hardware_state)
+        self.__publish_hardware_state()
 
     # ------------------------------------------------------------------
     # Input callbacks
@@ -320,6 +324,7 @@ class ArmSimNode(Node):
             self.__arm_enabled = False
             if self.__started:
                 self.__hold_current()
+            self.__publish_armed_state()
             self.get_logger().info("Arm disabled")
             return
 
@@ -329,6 +334,7 @@ class ArmSimNode(Node):
         if not self.__arm_enabled:
             self.__arm_enabled = True
             self.__hold_current()
+            self.__publish_armed_state()
             self.get_logger().info("Arm enabled")
 
     def __on_estop_received(self, msg: Bool):
@@ -345,6 +351,7 @@ class ArmSimNode(Node):
             return
         self.__estop = True
         self.__arm_enabled = False
+        self.__publish_armed_state()
         # Before the first enabled tick there is no running pose to hold;
         # keep the boot target so the arm can still recover to home once the
         # controller is active instead of latching the startup sag.
@@ -382,11 +389,24 @@ class ArmSimNode(Node):
                 for index in OPEN_CAN_JOINTS:
                     self.__targets_ticks[index] = self.__commands_ticks[index]
         self.__publish_torque_state()
+        self.__publish_armed_state()
 
     def __publish_torque_state(self):
         """Report the torque level for diagnostics."""
         self.__torque_state_publisher.publish(
             Bool(data=self.__torque_enabled))
+
+    def __publish_armed_state(self):
+        """Report simulated hardware-armed state for readiness."""
+        self.__armed_publisher.publish(
+            Bool(data=bool(
+                self.__arm_enabled and not self.__estop
+                and self.__torque_enabled)))
+
+    def __publish_hardware_state(self):
+        """Republish the hardware levels consumed by the arm master."""
+        self.__publish_torque_state()
+        self.__publish_armed_state()
 
     def __on_external_torque(self, msg: Float64MultiArray):
         """Latch a synthetic external joint torque for co-bot tests."""

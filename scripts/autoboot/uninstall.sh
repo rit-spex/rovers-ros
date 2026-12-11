@@ -17,8 +17,9 @@ if [ "$(id -u)" -ne 0 ]; then
     exec sudo -- "$_here/uninstall.sh" "$@"
 fi
 
-# Best effort: the unit may already be stopped or disabled.
-systemctl stop "$_service" 2>/dev/null || true
+# Best effort: the unit may already be stopped or disabled.  Do not block on
+# the ROS stack's shutdown; the unit's own timeout bounds that.
+systemctl stop --no-block "$_service" 2>/dev/null || true
 systemctl disable "$_service" 2>/dev/null || true
 
 if [ -f "$_service_dst" ]; then
