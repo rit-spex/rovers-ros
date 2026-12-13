@@ -142,6 +142,20 @@ def test_request_can_target_one_motor():
     assert message.signals["OPCODE_MSB"].value == 0x60
 
 
+def test_request_health_asks_for_status_and_error_everywhere():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.request_health()
+
+    assert len(node.published) == 2 * len(JOINT_MESSAGE_IDS)
+    indices = {
+        message.signals["OPCODE_LSB"].value
+        | (message.signals["OPCODE_MSB"].value << 8)
+        for message in node.published
+    }
+    assert indices == {0x6041, 0x603F}
+
+
 def test_request_object_can_read_a_vendor_subindex():
     node = _Node()
     handler = OpenCanHandler(node)

@@ -415,6 +415,9 @@ final defense-in-depth layer, not a policy owner.
 - MUST follow the five target topics produced by safety.
 - MUST follow the torque level published by the arm master.
 - MUST publish measured joint angles and available velocity feedback.
+- MUST publish `/ARM/STATE/DRIVE_FAULT` with the indices of OpenCAN drives
+  whose CiA 402 statusword fault bit is set, and log each transition. This is
+  diagnostic only: it MUST NOT by itself disarm the arm or gate `/ARM/READY`.
 - MUST reject non-finite targets.
 - MUST enforce its final hardware envelope. A target outside the envelope is
   dropped or clamped with an error, never silently passed through.
@@ -572,6 +575,7 @@ updated together.
 | `/ARM/JOINT/CURRENT_*` | hardware | master, action driver, safety | Measured joint angles |
 | `/ARM/JOINT/TORQUE_*` | hardware, sim | co-bot, sniffer | Raw CiA 402 torque for base/shoulder/elbow |
 | `/ARM/JOINT/MOTOR_CURRENT_*` | hardware, sim | sniffer | Raw CiA 402 motor current for base/shoulder/elbow |
+| `/ARM/STATE/DRIVE_FAULT` | hardware | sniffer, diagnostics | OpenCAN drives with the CiA 402 fault bit set |
 | `/ARM/READY` | arm master | safety, action driver, end effector | Motion gate |
 | `/ARM/STATE/LIMIT_MODE` | arm master | action driver, planner | Active limit mode |
 | `/ARM/STATE/LOCKED_JOINTS` | arm master | action driver, planner | Effective lock indices |

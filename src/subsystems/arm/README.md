@@ -220,6 +220,7 @@ Outputs:
 | `/ARM/JOINT/CURRENT_VELOCITY_*` | `std_msgs/Float32` | OpenCAN joint velocity feedback [rad/s] |
 | `/ARM/JOINT/TORQUE_*` | `std_msgs/Float32` | OpenCAN torque feedback, per-mille of rated torque |
 | `/ARM/JOINT/MOTOR_CURRENT_*` | `std_msgs/Float32` | OpenCAN motor current, per-mille of rated current |
+| `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | OpenCAN joint indices whose statusword fault bit is set; diagnostics only, does not gate motion |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied torque level; republished periodically for late subscribers |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
 
@@ -247,6 +248,9 @@ Safety behaviour:
 - Torque is polled every control cycle because the co-bot uses it as its
   control signal. Motor current is a slower diagnostic poll (every 10
   cycles), so the extra read traffic stays modest.
+- Statusword and error code are polled every 10 cycles. A drive that trips
+  its fault bit is logged and listed on `/ARM/STATE/DRIVE_FAULT`. This is
+  observational only: it neither disarms the arm nor gates `/ARM/READY`.
 - `destroy_node()` makes a best-effort attempt to disable the motors.
 
 ## `arm_end_effector_node`

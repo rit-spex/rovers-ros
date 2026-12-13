@@ -677,9 +677,9 @@ ARM_TORQUE_STATE_TOPIC = "/ARM/STATE/TORQUE_ENABLED"
 # consumes it so /ARM/READY cannot be true during the enable sequence.
 ARM_HARDWARE_ARMED_TOPIC = "/ARM/STATE/HARDWARE_ARMED"
 
-# Hardware-reported drive fault / not-operation-enabled state.
-# std_msgs/UInt8MultiArray of joint indices in ARM_JOINT_NAMES order;
-# an empty array means every OpenCAN drive is healthy.
+# Hardware-reported drive fault state.  std_msgs/UInt8MultiArray of joint
+# indices in ARM_JOINT_NAMES order whose CiA 402 statusword fault bit is set;
+# an empty array means every OpenCAN drive is healthy.  Diagnostic only.
 ARM_DRIVE_FAULT_TOPIC = "/ARM/STATE/DRIVE_FAULT"
 
 

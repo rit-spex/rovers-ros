@@ -10,11 +10,12 @@ import math
 
 from helpers.arm_constants import (
     ArmJoint,
+    ARM_DRIVE_FAULT_TOPIC,
     ARM_ENABLED_TOPIC,
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
-    MOTOR_CURRENT_TOPICS, PRIMARY_ARM_JOINTS,
+    JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS, PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC, TORQUE_TOPICS,
     hardware_angle_limits,
@@ -27,6 +28,7 @@ from constants.CAN_constants import (
 from constants.CAN_structs import Message
 from constants.can_encoding import TeensyCommunication
 from constants.can_frames import build_can_frame
+from constants.status_codes import describe_statusword, statusword_has_fault
 from custom_interfaces.msg import Can
 
 import rclpy
@@ -34,7 +36,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
 from rclpy.publisher import Publisher
-from std_msgs.msg import Bool, Float32
+from std_msgs.msg import Bool, Float32, UInt8MultiArray
 
 from .open_can_handler import OpenCanHandler
 
@@ -56,6 +58,11 @@ HOLD_REFRESH_SEC = 0.2
 # rate to keep the extra read traffic off the bus.
 CURRENT_POLL_CYCLES = 10
 
+# Poll statusword (0x6041) and error code (0x603F) every 10 control cycles
+# (~0.4 s) so a drive that trips a fault and stops following its targets
+# becomes visible without flooding the bus.
+HEALTH_POLL_CYCLES = 10
+
 
 class ArmHardwareNode(Node):
     """Bridge the arm ROS topics to the motor backends over CAN."""
@@ -64,6 +71,7 @@ class ArmHardwareNode(Node):
     __angle_publishers: dict[ArmJoint, Publisher]
     __torque_publishers: dict[ArmJoint, Publisher]
     __current_publishers: dict[ArmJoint, Publisher]
+    __fault_publisher: Publisher
     __can_publishers: dict[CAN_MESSAGE_IDS, Publisher]
 
     # The arm MUST be enabled to move. This is a safety feature that
@@ -85,6 +93,14 @@ class ArmHardwareNode(Node):
         self.__velocity_toggle = False
         self.__feedback_refresh_counter = 0
         self.__current_poll_counter = 0
+        self.__health_poll_counter = 0
+        # Statusword fault bit per OpenCAN drive.  This is diagnostics only:
+        # a fault is reported and logged, but it does not disarm the arm or
+        # gate /ARM/READY.
+        self.__drive_faulted = {
+            motor_idx: False for motor_idx in JOINT_MESSAGE_IDS}
+        self.__motors_error_code = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
 
@@ -122,11 +138,12 @@ class ArmHardwareNode(Node):
             timer_period_sec=DT,
             callback=self.request_position,
         )
-        # The master uses this level in /ARM/READY.  Republish it so a
-        # master that starts after the hardware still sees the current level.
+        # The master uses this level in /ARM/READY.  Republish it, and the
+        # drive-fault list, so a consumer that starts after the hardware
+        # still sees the current state.
         self.create_timer(
             timer_period_sec=TORQUE_STATE_REFRESH_SEC,
-            callback=self.__publish_torque_state,
+            callback=self.__publish_hardware_state,
         )
         # Keep the disable/E-stop hold asserted while the arm is not taking
         # new targets.  This is a no-op while the arm is enabled and running.
@@ -134,7 +151,7 @@ class ArmHardwareNode(Node):
             timer_period_sec=HOLD_REFRESH_SEC,
             callback=self.__refresh_hold,
         )
-        self.__publish_torque_state()
+        self.__publish_hardware_state()
 
     def set_arm_motor_publishers(self):
         """Create the CAN and joint-state publishers for the arm motors."""
@@ -189,6 +206,15 @@ class ArmHardwareNode(Node):
         self.__torque_state_publisher = self.create_publisher(
             msg_type=Bool,
             topic=ARM_TORQUE_STATE_TOPIC,
+            qos_profile=10,
+        )
+
+        # Diagnostics-only fault list: the indices of OpenCAN drives whose
+        # CiA 402 statusword has the fault bit set.  It is published for the
+        # sniffer and operators; it does not gate motion.
+        self.__fault_publisher = self.create_publisher(
+            msg_type=UInt8MultiArray,
+            topic=ARM_DRIVE_FAULT_TOPIC,
             qos_profile=10,
         )
 
@@ -603,6 +629,58 @@ class ArmHardwareNode(Node):
         self.__torque_state_publisher.publish(
             Bool(data=self.__torque_enabled))
 
+    def __publish_hardware_state(self):
+        """Republish the levels a late-starting consumer may have missed."""
+        self.__publish_torque_state()
+        self.__publish_fault_state()
+
+    def __publish_fault_state(self):
+        """Report faulted OpenCAN joints as indices on the diagnostics topic."""
+        faulted = [
+            int(motor_idx) for motor_idx in JOINT_MESSAGE_IDS
+            if self.__drive_faulted[motor_idx]]
+        self.__fault_publisher.publish(UInt8MultiArray(data=faulted))
+
+    def __handle_drive_health(self, motor_idx, can_message) -> bool:
+        """Track the statusword fault bit and its error code.
+
+        A drive that trips a following-error or other fault stops following
+        its targets, so this publishes the faulted joint index on
+        ``/ARM/STATE/DRIVE_FAULT`` and logs the transition.  It deliberately
+        does not disarm the arm or gate ``/ARM/READY``: the hardware node is
+        an observer here, not the fault-policy owner.
+        """
+        error_code = self.__open_can.decode_error_code(can_message)
+        if error_code is not None:
+            previous = self.__motors_error_code[motor_idx]
+            self.__motors_error_code[motor_idx] = error_code
+            if (self.__drive_faulted[motor_idx] and error_code
+                    and error_code != previous):
+                self.get_logger().error(
+                    f"{motor_idx.name} drive error 0x{error_code:04X}")
+            return True
+
+        status = self.__open_can.decode_statusword(can_message)
+        if status is None:
+            return False
+
+        faulted = statusword_has_fault(status)
+        if faulted == self.__drive_faulted[motor_idx]:
+            return True
+
+        self.__drive_faulted[motor_idx] = faulted
+        if faulted:
+            error = self.__motors_error_code[motor_idx]
+            error_text = f", error 0x{error:04X}" if error else ""
+            self.get_logger().error(
+                f"{motor_idx.name} drive fault (statusword 0x{status:04X}: "
+                f"{describe_statusword(status)}{error_text}); the drive "
+                f"ignores targets until it is reset")
+        else:
+            self.get_logger().info(f"{motor_idx.name} drive fault cleared")
+        self.__publish_fault_state()
+        return True
+
     def __on_new_CAN_message_received(self, msg: Can):
         """Decode a motor frame and publish the reported angle."""
         # Feedback is published even while the arm is disabled so the
@@ -635,6 +713,8 @@ class ArmHardwareNode(Node):
                 if torque is not None:
                     self.__torque_publishers[motor_idx].publish(
                         Float32(data=float(torque)))
+                    return
+                if self.__handle_drive_health(motor_idx, can_message):
                     return
                 velocity = self.__open_can.decode_velocity(
                     motor_idx, can_message)
@@ -670,10 +750,11 @@ class ArmHardwareNode(Node):
 
         This runs even while the arm is disabled so measured angles stay
         available to the controller.  Torque is the co-bot control signal and
-        is polled every cycle; motor current is diagnostic and is polled on a
-        slower counter.  Velocity stays a slow diagnostic poll: one of the
-        shoulder/elbow velocity objects is requested on the same cadence as
-        the late-subscriber feedback refresh.
+        is polled every cycle; motor current and drive health (statusword and
+        error code) are diagnostic and polled on slower counters.  Velocity
+        stays a slow diagnostic poll: one of the shoulder/elbow velocity
+        objects is requested on the same cadence as the late-subscriber
+        feedback refresh.
         """
         self.__open_can.request_positions()
         self.__open_can.request_torque()
@@ -681,6 +762,10 @@ class ArmHardwareNode(Node):
             (self.__current_poll_counter + 1) % CURRENT_POLL_CYCLES)
         if self.__current_poll_counter == 0:
             self.__open_can.request_current()
+        self.__health_poll_counter = (
+            (self.__health_poll_counter + 1) % HEALTH_POLL_CYCLES)
+        if self.__health_poll_counter == 0:
+            self.__open_can.request_health()
 
         self.__feedback_refresh_counter = (
             (self.__feedback_refresh_counter + 1) % FEEDBACK_REFRESH_CYCLES)

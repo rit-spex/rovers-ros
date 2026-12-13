@@ -335,7 +335,7 @@ def _reply(message_type, object_index, value, size, subindex=0):
 
 
 def _telemetry_dummy():
-    """Dummy wired to a real handler and the feedback publishers."""
+    """Build a dummy wired to a real handler and the feedback publishers."""
     dummy = _Dummy()
     dummy._ArmHardwareNode__open_can = OpenCanHandler(dummy)
     dummy._ArmHardwareNode__angle_publishers = {
@@ -346,6 +346,17 @@ def _telemetry_dummy():
         motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__current_publishers = {
         motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__drive_faulted = {
+        motor_idx: False for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__motors_error_code = {
+        motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__fault_publisher = _Publisher()
+    dummy._ArmHardwareNode__handle_drive_health = (
+        lambda motor_idx, can_message:
+        ArmHardwareNode._ArmHardwareNode__handle_drive_health(
+            dummy, motor_idx, can_message))
+    dummy._ArmHardwareNode__publish_fault_state = (
+        lambda: ArmHardwareNode._ArmHardwareNode__publish_fault_state(dummy))
     dummy.decode_can_packet = TeensyCommunication.decode_can_packet
     return dummy
 
@@ -393,6 +404,82 @@ def test_motor_current_response_is_published_on_its_own_topic():
     assert angles[ArmJoint.BASE].values == []
 
 
+def test_statusword_fault_publishes_the_joint_index():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.STATUSWORD,
+        0x0008 | 0x0027,
+        4,
+    )
+
+    _deliver(dummy, message)
+
+    faults = dummy._ArmHardwareNode__fault_publisher.values
+    assert [list(value) for value in faults] == [[int(ArmJoint.BASE)]]
+    # A fault is reported only; it must not silently disable the arm.
+    assert dummy.arm_enabled is True
+
+
+def test_statusword_without_the_fault_bit_publishes_nothing():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.STATUSWORD,
+        0x0027,
+        4,
+    )
+
+    _deliver(dummy, message)
+
+    assert dummy._ArmHardwareNode__fault_publisher.values == []
+
+
+def test_clearing_the_fault_bit_empties_the_fault_list():
+    dummy = _telemetry_dummy()
+    fault = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.STATUSWORD,
+        0x0008 | 0x0027,
+        4,
+    )
+    healthy = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.STATUSWORD,
+        0x0027,
+        4,
+    )
+
+    _deliver(dummy, fault)
+    _deliver(dummy, healthy)
+
+    faults = dummy._ArmHardwareNode__fault_publisher.values
+    assert [list(value) for value in faults] == [[int(ArmJoint.BASE)], []]
+
+
+def test_error_code_is_tracked_for_a_faulted_drive():
+    dummy = _telemetry_dummy()
+    fault = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.STATUSWORD,
+        0x0008 | 0x0027,
+        4,
+    )
+    error = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_2,
+        OPEN_CAN.OBJECT.ERROR_CODE,
+        0x2310,
+        2,
+    )
+
+    _deliver(dummy, fault)
+    _deliver(dummy, error)
+
+    assert dummy._ArmHardwareNode__motors_error_code[
+        ArmJoint.BASE] == 0x2310
+    assert any("0x2310" in message for message in dummy.logger.messages)
+
+
 class _PollingOpenCan:
     """Record which read polls the timer requests."""
 
@@ -408,6 +495,9 @@ class _PollingOpenCan:
     def request_current(self):
         self.calls.append("current")
 
+    def request_health(self):
+        self.calls.append("health")
+
     def request_velocity(self, motor_idx):
         self.calls.append("velocity")
 
@@ -417,6 +507,7 @@ def test_request_polls_torque_every_cycle_and_current_slower():
     dummy._ArmHardwareNode__open_can = _PollingOpenCan()
     dummy._ArmHardwareNode__feedback_refresh_counter = 0
     dummy._ArmHardwareNode__current_poll_counter = 0
+    dummy._ArmHardwareNode__health_poll_counter = 0
 
     for _ in range(CURRENT_POLL_CYCLES):
         ArmHardwareNode.request_position(dummy)
@@ -426,3 +517,4 @@ def test_request_polls_torque_every_cycle_and_current_slower():
     # Torque is the co-bot control signal and must not be undersampled.
     assert calls.count("torque") == CURRENT_POLL_CYCLES
     assert calls.count("current") == 1
+    assert calls.count("health") == 1

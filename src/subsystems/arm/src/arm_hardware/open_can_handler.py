@@ -609,6 +609,17 @@ class OpenCanHandler:
         """
         self._request_signal(OPEN_CAN.ID.READ_ERROR, motor_idx)
 
+    def request_health(self) -> None:
+        """Request statusword and error code from every OpenCAN motor.
+
+        This is the periodic fault poll.  A drive that trips a following
+        error or another fault stops following its targets; the statusword
+        is the only place that is visible.
+        """
+        for motor_idx in JOINT_MESSAGE_IDS:
+            self.request_status(motor_idx)
+            self.request_error(motor_idx)
+
     def request_modes(
         self, motor_idx: ArmJoint | None = None
     ) -> None:
