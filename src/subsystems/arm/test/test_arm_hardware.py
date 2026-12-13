@@ -72,6 +72,7 @@ class _Dummy:
         self._ArmHardwareNode__fault_reset_wait = 0
         self._ArmHardwareNode__fault_reset_latched = False
         self._ArmHardwareNode__fault_reset_joints = []
+        self._ArmHardwareNode__fault_reset_attempts = 0
         self._ArmHardwareNode__torque_enabled = True
         self._ArmHardwareNode__torque_state_publisher = _Publisher()
         self._ArmHardwareNode__hardware_armed_publisher = _Publisher()
@@ -89,6 +90,8 @@ class _Dummy:
         self._ArmHardwareNode__drive_not_ready = {
             motor_idx: False for motor_idx in JOINT_MESSAGE_IDS}
         self._ArmHardwareNode__motors_error_code = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self._ArmHardwareNode__motors_statusword = {
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
         self._ArmHardwareNode__health_poll_counter = 0
         self.fault_messages = []
@@ -146,6 +149,13 @@ class _Dummy:
         return ArmHardwareNode._ArmHardwareNode__fresh_open_can_ticks(
             self, motor_idx)
 
+    def _ArmHardwareNode__fault_reset_cycles(self, seconds):
+        return ArmHardwareNode._ArmHardwareNode__fault_reset_cycles(seconds)
+
+    def _ArmHardwareNode__fault_reset_joint_list(self, joints):
+        return ArmHardwareNode._ArmHardwareNode__fault_reset_joint_list(
+            self, joints)
+
     def _ArmHardwareNode__disable_after_fault(self):
         ArmHardwareNode._ArmHardwareNode__disable_after_fault(self)
 
@@ -178,6 +188,9 @@ class _Dummy:
 
     def request_status(self, motor_idx=None):
         self.calls.append(("request_status", motor_idx))
+
+    def request_error(self, motor_idx=None):
+        self.calls.append(("request_error", motor_idx))
 
     def request_interpolation_time(self):
         self.calls.append(("request_interp",))
@@ -698,7 +711,7 @@ def _run_fault_reset(dummy):
     for _ in range(100):
         if dummy._ArmHardwareNode__fault_reset_step < 0:
             break
-        if dummy._ArmHardwareNode__fault_reset_step == 4:
+        if dummy._ArmHardwareNode__fault_reset_step == 3:
             dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = False
         ArmHardwareNode._ArmHardwareNode__advance_fault_reset(dummy)
     return dummy
@@ -721,6 +734,28 @@ def test_fault_reset_writes_the_standard_controlwords():
     assert dummy._ArmHardwareNode__fault_reset_step == -1
     assert any(
         "faults cleared" in message for message in dummy.logger.messages)
+
+
+def test_fault_reset_retries_and_reports_the_drive_error():
+    """A drive that ignores every reset edge must not fail silently."""
+    dummy = _Dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+    dummy._ArmHardwareNode__motors_statusword[ArmJoint.BASE] = 0x043F
+    dummy._ArmHardwareNode__motors_error_code[ArmJoint.BASE] = 0x2310
+
+    ArmHardwareNode._ArmHardwareNode__fault_reset_callback(
+        dummy, Bool(data=True))
+    for _ in range(400):
+        if dummy._ArmHardwareNode__fault_reset_step < 0:
+            break
+        ArmHardwareNode._ArmHardwareNode__advance_fault_reset(dummy)
+
+    assert dummy._ArmHardwareNode__fault_reset_step == -1
+    assert any(
+        "incomplete on BASE" in message
+        for message in dummy.logger.messages)
+    assert any("0x2310" in message for message in dummy.logger.messages)
 
 
 def test_fault_reset_rearms_when_enable_is_still_requested():

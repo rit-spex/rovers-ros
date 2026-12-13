@@ -67,6 +67,15 @@ HEALTH_POLL_CYCLES = 10
 IP_ENABLE_STEP_CYCLES = 2
 IP_MODE_CONFIRM_CYCLES = 4
 
+# Fault reset is a CiA 402 state-machine handshake, not a single write.  Give
+# the drive time to finish its fault reaction, hold bit 7 long enough to be
+# seen, and confirm after the shutdown write.  The drive may need several
+# attempts if the first reset edge lands during the reaction.
+FAULT_RESET_SETTLE_SEC = 0.5
+FAULT_RESET_PULSE_SEC = 0.5
+FAULT_RESET_CONFIRM_SEC = 0.5
+FAULT_RESET_ATTEMPTS = 3
+
 # Give the one-time enable read-back a few cycles to reach the drive before
 # requesting 0x6061/0x60C2 for the log.  It is diagnostic only; it does not
 # gate motion or retry.
@@ -115,6 +124,7 @@ class ArmHardwareNode(Node):
         self.__fault_reset_wait = 0
         self.__fault_reset_latched = False
         self.__fault_reset_joints = []
+        self.__fault_reset_attempts = 0
         self.__ip_mode_seen = {
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
         self.__ip_status_seen = {
@@ -138,6 +148,8 @@ class ArmHardwareNode(Node):
         self.__drive_not_ready = {
             motor_idx: False for motor_idx in JOINT_MESSAGE_IDS}
         self.__motors_error_code = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self.__motors_statusword = {
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
         self.__health_poll_counter = HEALTH_POLL_CYCLES // 2
         self.__motors_torque = {
@@ -450,9 +462,17 @@ class ArmHardwareNode(Node):
         self.__fault_reset_joints = [
             motor_idx for motor_idx in JOINT_MESSAGE_IDS
             if self.__drive_faulted[motor_idx]]
+        # Pull the current error codes before touching the controlword so a
+        # failed reset can report why the drive latched the fault.
+        for motor_idx in self.__fault_reset_joints:
+            self.__open_can.request_error(motor_idx)
+        self.__fault_reset_attempts = 1
         self.__fault_reset_step = 0
         self.__fault_reset_wait = 0
-        self.get_logger().info("Resetting OpenCAN drive faults")
+        self.get_logger().info(
+            f"Resetting OpenCAN drive faults on "
+            f"{self.__fault_reset_joint_list(self.__fault_reset_joints)} "
+            f"(attempt 1/{FAULT_RESET_ATTEMPTS})")
 
     def __forget_targets(self):
         """Drop cached targets so a re-enable cannot resume stale motion.
@@ -1011,9 +1031,14 @@ class ArmHardwareNode(Node):
     def __advance_fault_reset(self):
         """Step the explicit CiA 402 fault-reset sequence.
 
-        Shutdown -> fault-reset rising edge -> shutdown clears bit 7 -> read
-        status.  Torque is intentionally removed by the reset; the caller
-        must have disabled the arm first.  Every step returns explicitly.
+        Shutdown -> hold the fault-reset edge -> shutdown clears bit 7 ->
+        read status and error.  Each phase uses its own settle time because a
+        base drive can still be executing its fault reaction long after the
+        fault bit is first reported.  A missed edge is retried a few times
+        before reporting the reset incomplete.
+
+        Torque is intentionally removed by the reset; the caller must have
+        disabled the arm first.  Every step returns explicitly.
         """
         if self.__fault_reset_wait > 0:
             self.__fault_reset_wait -= 1
@@ -1023,48 +1048,85 @@ class ArmHardwareNode(Node):
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.set_controlword_for(motor_idx, 0x0006)
             self.__fault_reset_step = 1
-            self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+            self.__fault_reset_wait = self.__fault_reset_cycles(
+                FAULT_RESET_SETTLE_SEC)
             return
         if self.__fault_reset_step == 1:
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.set_controlword_for(motor_idx, 0x0086)
             self.__fault_reset_step = 2
-            self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+            self.__fault_reset_wait = self.__fault_reset_cycles(
+                FAULT_RESET_PULSE_SEC)
             return
         if self.__fault_reset_step == 2:
             for motor_idx in self.__fault_reset_joints:
                 self.__open_can.set_controlword_for(motor_idx, 0x0006)
+                self.__open_can.request_status(motor_idx)
+                self.__open_can.request_error(motor_idx)
             self.__fault_reset_step = 3
-            self.__fault_reset_wait = IP_ENABLE_STEP_CYCLES
+            self.__fault_reset_wait = self.__fault_reset_cycles(
+                FAULT_RESET_CONFIRM_SEC)
             return
         if self.__fault_reset_step == 3:
-            for motor_idx in self.__fault_reset_joints:
-                self.__open_can.request_status(motor_idx)
-            self.__fault_reset_step = 4
-            self.__fault_reset_wait = IP_MODE_CONFIRM_CYCLES
-            return
-        if self.__fault_reset_step == 4:
             remaining = [
-                motor_idx.name for motor_idx in self.__fault_reset_joints
+                motor_idx for motor_idx in self.__fault_reset_joints
                 if self.__drive_faulted[motor_idx]]
-            self.__fault_reset_step = -1
-            self.__fault_reset_wait = 0
-            self.__fault_reset_joints = []
-            if remaining:
-                self.get_logger().error(
-                    f"Fault reset incomplete on {', '.join(remaining)}")
-            else:
+            if not remaining:
+                self.__fault_reset_step = -1
+                self.__fault_reset_wait = 0
+                self.__fault_reset_joints = []
+                self.__fault_reset_attempts = 0
                 self.get_logger().info("OpenCAN drive faults cleared")
                 # The reset leaves the drive in Shutdown, so torque is off.
                 # If the master still commands enable, restore it now
                 # instead of waiting for the next 1 Hz level republish.
                 self.__enable_retry_at = 0.0
                 self.__maybe_start_enable()
+                self.__publish_fault_state()
+                return
+            if self.__fault_reset_attempts < FAULT_RESET_ATTEMPTS:
+                self.__fault_reset_attempts += 1
+                self.__fault_reset_step = 0
+                self.__fault_reset_wait = 0
+                self.get_logger().warning(
+                    f"Fault reset attempt "
+                    f"{self.__fault_reset_attempts - 1}/"
+                    f"{FAULT_RESET_ATTEMPTS} incomplete on "
+                    f"{self.__fault_reset_joint_list(remaining)}; retrying")
+                return
+            self.__fault_reset_step = -1
+            self.__fault_reset_wait = 0
+            self.__fault_reset_joints = []
+            self.__fault_reset_attempts = 0
+            self.get_logger().error(
+                f"Fault reset incomplete on "
+                f"{self.__fault_reset_joint_list(remaining)} after "
+                f"{FAULT_RESET_ATTEMPTS} attempts")
             self.__publish_fault_state()
             return
 
         self.__fault_reset_step = -1
         self.__fault_reset_wait = 0
+
+    @staticmethod
+    def __fault_reset_cycles(seconds):
+        """Convert a fault-reset phase duration to control cycles."""
+        return max(1, int(round(float(seconds) / DT)))
+
+    def __fault_reset_joint_list(self, joints):
+        """Format faulted joints with their last statusword and error code."""
+        entries = []
+        for motor_idx in joints:
+            status = self.__motors_statusword.get(motor_idx)
+            error = self.__motors_error_code.get(motor_idx)
+            details = []
+            if status is not None:
+                details.append(f"status 0x{status:04X}")
+            if error is not None:
+                details.append(f"error 0x{error:04X}")
+            suffix = f" ({', '.join(details)})" if details else ""
+            entries.append(f"{motor_idx.name}{suffix}")
+        return ", ".join(entries)
 
     def __publish_hardware_state(self):
         """Republish the hardware levels consumed by the arm master."""
@@ -1231,6 +1293,7 @@ class ArmHardwareNode(Node):
         """
         status = self.__open_can.decode_statusword(can_message)
         if status is not None:
+            self.__motors_statusword[motor_idx] = status
             if self.__ip_enable_step >= 0:
                 self.__ip_status_seen[motor_idx] = status
 
