@@ -144,7 +144,8 @@ counter, so a repeated stall is still a visible new event.
 
 `arm_master` is the sole owner of:
 
-- arm control source (`NONE`, `TELEOP`, `AUTO`, `TYPING`, `ACTION_DRIVER`),
+- arm control source (`NONE`, `TELEOP`, `AUTO`, `TYPING`, `ACTION_DRIVER`,
+  `COBOT`, `CALIBRATION`),
 - active `ArmLimitMode`,
 - operator joint locks and effective lock set,
 - planar, flipped, and observed zenith-region flags,
@@ -229,7 +230,7 @@ route-planner mode and does not depend on the SpaceMouse.
   `arm_safety_limits` to create the trajectory.
 - MUST publish `ArmJointsPose` with `source = "action_driver"` on
   `/ARM/JOINTS/REQUEST` while an action is moving.
-- MUST publish moving setpoints at 20 Hz or faster.
+- MUST publish moving setpoints at the arm control rate.
 - A `home_joint:<n>` command MUST move only joint `n`. Every other joint MUST
   be held at its measured angle for the action, never at a stale action
   setpoint.
@@ -279,7 +280,7 @@ On release, cancel, or preemption:
   according to the action's semantics.
 
 This intentionally relaxes the older "continue publishing the last setpoint
-at 20 Hz while static" requirement. The 20 Hz requirement applies while the
+while static" requirement. The control-rate requirement applies while the
 action is moving.
 
 ### 4.5 Resting contract
@@ -449,6 +450,14 @@ final defense-in-depth layer, not a policy owner.
 - MUST zero stale axes.
 - MUST NOT know about limit modes, locks, or action state.
 
+Teleop is the manual override. A nonzero teleop sample is an implicit
+ownership request: the arm master MUST grant TELEOP, cancel an active action,
+and drop any latched co-bot, calibration, typing, or auto pose before
+forwarding the velocity. Zero samples are idle input and MUST NOT change
+ownership. While teleop owns the arm, the master MUST still forward zero
+samples so the planner receives the release immediately; dropping them makes
+the planner coast until its velocity timeout.
+
 ### 7.2 Planner / typing / future pose producers
 
 A planner or typing node is a pose producer.
@@ -557,10 +566,12 @@ updated together.
 | `/ARM/CONTROL/REQUEST` | operator | arm master | Control ownership request |
 | `/ARM/TELEOP/CMD_VELOCITY` | teleop | arm master | Normalized Cartesian intent |
 | `/ARM/CMD_VELOCITY` | arm master | planner | Arbitrated teleop velocity |
-| `/ARM/JOINTS/REQUEST` | planner, action driver | arm master | Producer pose plus source |
+| `/ARM/JOINTS/REQUEST` | planner, action driver, co-bot, calibration | arm master | Producer pose plus source |
 | `/ARM/JOINTS/POSE` | arm master | safety | Authorized pose plus authoritative state |
 | `/ARM/JOINTS/BOUNDED_POSE` | safety | diagnostics | Post-limit/lock/slew pose |
 | `/ARM/JOINT/CURRENT_*` | hardware | master, action driver, safety | Measured joint angles |
+| `/ARM/JOINT/TORQUE_*` | sim | co-bot, sniffer | Raw CiA 402 torque for base/shoulder/elbow |
+| `/ARM/JOINT/MOTOR_CURRENT_*` | sim | sniffer | Raw CiA 402 motor current for base/shoulder/elbow |
 | `/ARM/READY` | arm master | safety, action driver, end effector | Motion gate |
 | `/ARM/STATE/LIMIT_MODE` | arm master | action driver, planner | Active limit mode |
 | `/ARM/STATE/LOCKED_JOINTS` | arm master | action driver, planner | Effective lock indices |

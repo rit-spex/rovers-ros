@@ -19,11 +19,15 @@ from helpers.arm_constants import (
     ACTION_ACTIVE_IDLE,
     ACTION_ACTIVE_RESTING,
     ACTION_ACTIVE_ZENITH,
+    ARM_ACTION_CANCEL_COMMAND,
     ARM_ERROR_REJECTED,
     ARM_ERROR_UNKNOWN_COMMAND,
     ARM_JOINT_NAMES,
     ARM_POSE_SOURCE_ACTION_DRIVER,
+    ARM_POSE_SOURCE_CALIBRATION,
+    ARM_POSE_SOURCE_COBOT,
     ARM_POSE_SOURCE_ROUTE_PLANNER,
+    COBOT_TOGGLE_COMMAND,
     ArmControlSource,
     ArmJoint,
     ArmLimitMode,
@@ -66,6 +70,9 @@ class _Log:
     def warning(self, message):
         self.messages.append(("warning", message))
 
+    def error(self, message):
+        self.messages.append(("error", message))
+
 
 def _make_node(ready=True):
     """Build a bare master with the fields the tests touch."""
@@ -86,6 +93,10 @@ def _make_node(ready=True):
     node._ArmMasterNode__planner_at = 0.0
     node._ArmMasterNode__action_pose = None
     node._ArmMasterNode__action_at = 0.0
+    node._ArmMasterNode__cobot_pose = None
+    node._ArmMasterNode__cobot_at = 0.0
+    node._ArmMasterNode__calibration_pose = None
+    node._ArmMasterNode__calibration_at = 0.0
     node._ArmMasterNode__measured = list(HOMING_TARGET)
     node._ArmMasterNode__policy = ArmPolicy()
     node._ArmMasterNode__fk_model = build_arm_fk_model()
@@ -138,6 +149,8 @@ def test_control_source_parsing():
     assert parse_control_source("2") is ArmControlSource.AUTO
     assert parse_control_source("3") is ArmControlSource.TYPING
     assert parse_control_source("4") is ArmControlSource.ACTION_DRIVER
+    assert parse_control_source("5") is ArmControlSource.COBOT
+    assert parse_control_source("6") is ArmControlSource.CALIBRATION
     assert parse_control_source(99) is None
     assert parse_control_source("nope") is None
 
@@ -157,7 +170,9 @@ def test_every_requested_source_needs_a_ready_arm_and_no_estop():
     for request in (
             ArmControlSource.TELEOP,
             ArmControlSource.AUTO,
-            ArmControlSource.TYPING):
+            ArmControlSource.TYPING,
+            ArmControlSource.COBOT,
+            ArmControlSource.CALIBRATION):
         node = _make_node(ready=True)
         source, accepted, _ = node._ArmMasterNode__select_control_source(
             request)
@@ -181,6 +196,88 @@ def test_action_driver_cannot_request_control():
 
     assert not accepted
     assert source is ArmControlSource.TELEOP
+
+
+def test_cobot_toggle_switches_between_teleop_and_cobot():
+    node = _make_node(ready=True)
+
+    node._ArmMasterNode__toggle_cobot()
+    assert node._ArmMasterNode__control_source is ArmControlSource.COBOT
+
+    node._ArmMasterNode__toggle_cobot()
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
+
+
+def test_cobot_toggle_is_rejected_when_not_ready():
+    node = _make_node(ready=False)
+
+    node._ArmMasterNode__toggle_cobot()
+
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
+
+
+def test_cobot_pose_is_accepted_only_while_cobot_owns():
+    node = _make_node(ready=True)
+    pose = _pose(HOMING_TARGET, ARM_POSE_SOURCE_COBOT, speed=0.1)
+
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__cobot_pose is None
+
+    node._ArmMasterNode__control_source = ArmControlSource.COBOT
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__cobot_pose is not None
+
+    angles, speed, source = node._ArmMasterNode__authorized_pose(
+        time.monotonic())
+    assert angles == pytest.approx(HOMING_TARGET)
+    assert speed == pytest.approx(0.1)
+    assert source == ARM_POSE_SOURCE_COBOT
+
+
+def test_planner_pose_is_rejected_while_cobot_owns():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__control_source = ArmControlSource.COBOT
+    pose = _pose(HOMING_TARGET, ARM_POSE_SOURCE_ROUTE_PLANNER)
+
+    node._ArmMasterNode__on_producer_pose_received(pose)
+
+    assert node._ArmMasterNode__planner_pose is None
+
+
+def test_calibration_pose_is_accepted_only_for_calibration():
+    node = _make_node(ready=True)
+    pose = _pose(HOMING_TARGET, ARM_POSE_SOURCE_CALIBRATION)
+
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__calibration_pose is None
+
+    node._ArmMasterNode__control_source = ArmControlSource.CALIBRATION
+    node._ArmMasterNode__on_producer_pose_received(pose)
+    assert node._ArmMasterNode__calibration_pose is not None
+
+
+def test_cobot_command_routes_to_the_toggle():
+    node = _make_node(ready=True)
+    node._ArmMasterNode__on_command_received(String(data=COBOT_TOGGLE_COMMAND))
+    assert node._ArmMasterNode__control_source is ArmControlSource.COBOT
+
+
+def test_typing_command_toggles_typing_ownership():
+    node = _make_node(ready=True)
+
+    node._ArmMasterNode__on_command_received(String(data="typing"))
+    assert node._ArmMasterNode__control_source is ArmControlSource.TYPING
+
+    node._ArmMasterNode__on_command_received(String(data="typing"))
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
+
+
+def test_calibration_command_is_left_to_the_calibration_tool():
+    node = _make_node(ready=True)
+
+    node._ArmMasterNode__on_command_received(String(data="calibration"))
+
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
 
 
 def test_joint_readiness_expires():
@@ -346,10 +443,14 @@ def test_active_action_blocks_planner_fallback_when_pose_is_stale():
         _pose([0.0, 0.7, -0.7, 0.0, 0.0],
               ARM_POSE_SOURCE_ACTION_DRIVER))
     node._ArmMasterNode__action_at = time.monotonic() - 10.0
+    published_before = len(node._ArmMasterNode__pose_publisher.messages)
 
     node._ArmMasterNode__update()
 
-    assert not node._ArmMasterNode__pose_publisher.messages
+    # The action pose was forwarded when it arrived; a stale one must not be
+    # forwarded again or replaced by the planner fallback.
+    assert len(
+        node._ArmMasterNode__pose_publisher.messages) == published_before
 
 
 def test_released_control_source_blocks_the_planner_pose():
@@ -363,21 +464,88 @@ def test_released_control_source_blocks_the_planner_pose():
     assert not node._ArmMasterNode__pose_publisher.messages
 
 
-def test_teleop_is_forwarded_only_while_teleop_owns_a_ready_arm():
+def test_teleop_takes_priority_and_preempts_every_other_source():
+    for source in (
+            ArmControlSource.AUTO,
+            ArmControlSource.TYPING,
+            ArmControlSource.COBOT,
+            ArmControlSource.CALIBRATION):
+        node = _make_node()
+        node._ArmMasterNode__control_source = source
+        node._ArmMasterNode__planner_pose = (
+            HOMING_TARGET, 0.0)
+        node._ArmMasterNode__cobot_pose = (HOMING_TARGET, 0.0)
+        node._ArmMasterNode__calibration_pose = (HOMING_TARGET, 0.0)
+
+        node._ArmMasterNode__on_teleop_velocity(
+            Velocity(linear_x=0.1))
+
+        assert node._ArmMasterNode__control_source is \
+            ArmControlSource.TELEOP
+        assert node._ArmMasterNode__planner_pose is None
+        assert node._ArmMasterNode__cobot_pose is None
+        assert node._ArmMasterNode__calibration_pose is None
+        # The handover sends a zero stop first, then the operator input.
+        assert node._ArmMasterNode__velocity_publisher.messages[-1].linear_x \
+            == pytest.approx(0.1)
+        assert (node._ArmMasterNode__control_source_publisher.values[-1]
+                == int(ArmControlSource.TELEOP))
+
+
+def test_teleop_priority_cancels_an_active_action():
     node = _make_node()
-    velocity = Velocity(linear_x=0.1)
-
-    node._ArmMasterNode__on_teleop_velocity(velocity)
-    assert len(node._ArmMasterNode__velocity_publisher.messages) == 1
-
-    node._ArmMasterNode__control_source = ArmControlSource.AUTO
-    node._ArmMasterNode__on_teleop_velocity(velocity)
-    assert len(node._ArmMasterNode__velocity_publisher.messages) == 1
-
     node._ArmMasterNode__control_source = ArmControlSource.TELEOP
-    node._ArmMasterNode__estop = True
-    node._ArmMasterNode__on_teleop_velocity(velocity)
+    node._ArmMasterNode__action_state = ACTION_ACTIVE_FLIPPING
+    node._ArmMasterNode__action_state_at = time.monotonic()
+
+    node._ArmMasterNode__on_teleop_velocity(Velocity(linear_z=0.2))
+
+    assert node._ArmMasterNode__control_source is \
+        ArmControlSource.TELEOP
+    assert node._ArmMasterNode__action_cancel_publisher.values[-1] \
+        == ARM_ACTION_CANCEL_COMMAND
+    assert node._ArmMasterNode__velocity_publisher.messages[-1].linear_z \
+        == pytest.approx(0.2)
+
+
+def test_zero_teleop_does_not_change_ownership():
+    node = _make_node()
+    node._ArmMasterNode__control_source = ArmControlSource.COBOT
+
+    node._ArmMasterNode__on_teleop_velocity(Velocity())
+
+    assert node._ArmMasterNode__control_source is ArmControlSource.COBOT
+    assert not node._ArmMasterNode__velocity_publisher.messages
+
+
+def test_teleop_release_zero_is_forwarded_while_teleop_owns():
+    node = _make_node()
+    node._ArmMasterNode__control_source = ArmControlSource.TELEOP
+
+    node._ArmMasterNode__on_teleop_velocity(Velocity())
+
     assert len(node._ArmMasterNode__velocity_publisher.messages) == 1
+    forwarded = node._ArmMasterNode__velocity_publisher.messages[0]
+    assert forwarded.linear_x == 0.0
+    assert forwarded.linear_y == 0.0
+    assert forwarded.linear_z == 0.0
+    assert forwarded.angular_x == 0.0
+    assert forwarded.angular_y == 0.0
+    assert forwarded.angular_z == 0.0
+
+
+def test_teleop_priority_needs_a_ready_arm_and_no_estop():
+    node = _make_node(ready=False)
+
+    node._ArmMasterNode__on_teleop_velocity(Velocity(linear_x=0.1))
+
+    assert node._ArmMasterNode__control_source is ArmControlSource.TELEOP
+    assert not node._ArmMasterNode__velocity_publisher.messages
+
+    node = _make_node(ready=True)
+    node._ArmMasterNode__estop = True
+    node._ArmMasterNode__on_teleop_velocity(Velocity(linear_x=0.1))
+    assert not node._ArmMasterNode__velocity_publisher.messages
 
 
 def test_master_applies_gate_commands_and_routes_end_effector():
@@ -680,12 +848,14 @@ def test_action_pose_is_not_authorized_after_the_action_goes_idle():
         _pose(action, ARM_POSE_SOURCE_ACTION_DRIVER))
     node._ArmMasterNode__on_action_state_received(
         Int8(data=ACTION_ACTIVE_IDLE))
+    published_before = len(node._ArmMasterNode__pose_publisher.messages)
 
     node._ArmMasterNode__update()
 
     # The driver freezes its own setpoint; the master has no planner pose
-    # and no hold protocol to fall back on, so it writes nothing.
-    assert node._ArmMasterNode__pose_publisher.messages == []
+    # and no hold protocol to fall back on, so it writes nothing new.
+    assert len(
+        node._ArmMasterNode__pose_publisher.messages) == published_before
 
 
 def test_planner_pose_is_authorized_after_the_action_goes_idle():

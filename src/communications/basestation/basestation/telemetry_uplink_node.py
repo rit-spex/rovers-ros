@@ -51,6 +51,11 @@ ACTION_FLIPPING = 2
 ACTION_ZENITH = 3
 ACTION_RESTING = 4
 
+# Control-source values that get their own display flag.
+CONTROL_TYPING = 3
+CONTROL_COBOT = 5
+CONTROL_CALIBRATION = 6
+
 # Order matches the protocol's arm_encoders fields.
 ARM_JOINT_FEEDBACK = (
     ("/ARM/JOINT/CURRENT_BASE", "arm_base_position"),
@@ -177,6 +182,7 @@ class TelemetryUplink(Node):
         self._arm_locked = 0
         self._arm_planar = False
         self._arm_zenith = False
+        self._arm_control_source = 0
 
         # message id -> (last encoded payload, monotonic time it was sent)
         self._last_sent = {}
@@ -223,6 +229,9 @@ class TelemetryUplink(Node):
             Bool, "/ARM/STATE/PLANAR", self._on_arm_planar, 10)
         self.create_subscription(
             Bool, "/ARM/STATE/ZENITH", self._on_arm_zenith, 10)
+        self.create_subscription(
+            UInt8, "/ARM/STATE/CONTROL_SOURCE",
+            self._on_arm_control_source, 10)
         # These are present in the full arm stack.  When they are absent the
         # corresponding telemetry fields keep their zero defaults.
         self.create_subscription(
@@ -377,6 +386,11 @@ class TelemetryUplink(Node):
         self._arm_zenith = bool(msg.data)
         self._refresh_arm_state()
 
+    def _on_arm_control_source(self, msg: UInt8) -> None:
+        """Mirror the master's current motion owner."""
+        self._arm_control_source = int(msg.data)
+        self._refresh_arm_state()
+
     def _refresh_arm_state(self) -> None:
         """Rebuild the flags bitmask and publish both arm packets."""
         flags = 0
@@ -392,6 +406,12 @@ class TelemetryUplink(Node):
             flags |= 1 << 7
         if self._arm_action == ACTION_RESTING:
             flags |= 1 << 8
+        if self._arm_control_source == CONTROL_COBOT:
+            flags |= 1 << 9
+        if self._arm_control_source == CONTROL_TYPING:
+            flags |= 1 << 10
+        if self._arm_control_source == CONTROL_CALIBRATION:
+            flags |= 1 << 11
         packets = [self._arm_status]
         if all(self._arm_angles_seen.values()):
             packets.append(self._arm_encoders)

@@ -6,9 +6,10 @@ is covered without starting an executor.
 """
 
 import math
+import time
 
 import pytest
-from custom_interfaces.msg import Velocity
+from custom_interfaces.msg import SpaceMouseAxes, Velocity
 
 from arm_teleop.arm_teleop_node import (
     ArmTeleopNode,
@@ -19,11 +20,11 @@ from arm_teleop.arm_teleop_node import (
     normalize,
 )
 from helpers.arm_constants import (
-    DT,
     METERS_PER_INCH,
     RAW_MAX,
     ROTATION_SENS,
     SPACEMOUSE_AXIS_NAMES,
+    TELEOP_PUBLISH_RATE_HZ,
     TRANSLATION_SENS,
 )
 
@@ -36,6 +37,16 @@ class _Publisher:
 
     def publish(self, msg):
         self.messages.append(msg)
+
+
+class _Log:
+    """Minimal logger stand-in."""
+
+    def info(self, message):
+        pass
+
+    def warning(self, message):
+        pass
 
 
 def _make_node(raw_axes):
@@ -58,6 +69,10 @@ def _make_node(raw_axes):
     node._ArmTeleopNode__rotation_sens = ROTATION_SENS
     node._ArmTeleopNode__input_timeout = 0.0
     node._ArmTeleopNode__velocity_publisher = _Publisher()
+    node._ArmTeleopNode__publish_period = 1.0 / TELEOP_PUBLISH_RATE_HZ
+    node._ArmTeleopNode__last_publish_at = 0.0
+    node._ArmTeleopNode__stale_published = False
+    node.get_logger = lambda: _Log()
     return node
 
 
@@ -88,14 +103,29 @@ def test_axis_signs_and_sensitivity_convert_to_si_units():
         "x": RAW_MAX,
         "rz": RAW_MAX,
     }))
-    translation = TRANSLATION_SENS / DT * METERS_PER_INCH
+    translation = TRANSLATION_SENS * METERS_PER_INCH
     assert message.linear_x == pytest.approx(translation)
-    assert message.angular_z == pytest.approx(ROTATION_SENS / DT)
+    assert message.angular_z == pytest.approx(ROTATION_SENS)
 
     # The basestation owns device orientation, so every axis arrives already
-    # signed and arm teleop consumes it as-is.
+    # signed and arm teleop consumes it as-is.  In particular, the negative
+    # basestation signs must not be inverted again here.
     message = _publish(_make_node({"y": RAW_MAX}))
     assert message.linear_y == pytest.approx(translation)
+
+    message = _publish(_make_node({
+        "y": -RAW_MAX,
+        "z": -RAW_MAX,
+        "ry": -RAW_MAX,
+        "rz": -RAW_MAX,
+    }))
+    diagonal = 1.0 / math.sqrt(2.0)
+    assert message.linear_y == pytest.approx(-translation * diagonal)
+    assert message.linear_z == pytest.approx(-translation * diagonal)
+    assert message.angular_y == pytest.approx(
+        -ROTATION_SENS * diagonal)
+    assert message.angular_z == pytest.approx(
+        -ROTATION_SENS * diagonal)
 
 
 def test_diagonal_push_is_scaled_to_unit_magnitude():
@@ -104,7 +134,7 @@ def test_diagonal_push_is_scaled_to_unit_magnitude():
         "y": RAW_MAX,
         "z": RAW_MAX,
     }))
-    translation = TRANSLATION_SENS / DT * METERS_PER_INCH
+    translation = TRANSLATION_SENS * METERS_PER_INCH
     expected = translation / math.sqrt(3.0)
     assert message.linear_x == pytest.approx(expected)
     assert message.linear_y == pytest.approx(expected)
@@ -180,6 +210,75 @@ def test_staleness():
     assert not is_stale(9.8, 10.0, 0.5)
     assert is_stale(9.4, 10.0, 0.5)
     assert not is_stale(None, 10.0, 0.0)
+
+
+def test_stale_axis_does_not_replay_its_old_value_on_reconnect():
+    """A link outage must clear the dropout hold, not replay stale motion."""
+    node = _make_node({})
+    node._ArmTeleopNode__input_timeout = 0.5
+    now = time.monotonic()
+    node._ArmTeleopNode__axes["x"] = 100
+    node._ArmTeleopNode__axes_received_at["x"] = now - 10.0
+    node._ArmTeleopNode__axis_holds["x"]._held = 100
+
+    node._ArmTeleopNode__fresh_axes()
+
+    message = SpaceMouseAxes()
+    message.x = 0
+    node._ArmTeleopNode__on_axes_received(message)
+    assert node._ArmTeleopNode__axes["x"] == 0
+
+
+def test_axes_sample_publishes_the_command_immediately():
+    """The control command follows the axes sample, not a timer."""
+    node = _make_node({})
+    message = SpaceMouseAxes()
+    message.x = RAW_MAX
+
+    node._ArmTeleopNode__on_axes_received(message)
+
+    velocity = node._ArmTeleopNode__velocity_publisher.messages[-1]
+    assert velocity.linear_x == pytest.approx(
+        TRANSLATION_SENS * METERS_PER_INCH)
+
+
+def test_axes_samples_are_throttled_to_the_control_rate():
+    node = _make_node({})
+    node._ArmTeleopNode__last_publish_at = time.monotonic()
+    message = SpaceMouseAxes()
+    message.x = RAW_MAX
+
+    node._ArmTeleopNode__on_axes_received(message)
+
+    assert node._ArmTeleopNode__velocity_publisher.messages == []
+
+
+def test_release_is_published_immediately_despite_the_rate_gate():
+    """The only zero sample after a release must not be rate-limited away."""
+    node = _make_node({"x": RAW_MAX})
+    node._ArmTeleopNode__last_publish_at = time.monotonic()
+
+    node._ArmTeleopNode__on_axes_received(SpaceMouseAxes())
+
+    velocity = node._ArmTeleopNode__velocity_publisher.messages[-1]
+    assert velocity.linear_x == 0.0
+    assert velocity.linear_y == 0.0
+    assert velocity.linear_z == 0.0
+
+
+def test_watchdog_publishes_zero_once_when_the_axes_go_stale():
+    node = _make_node({})
+    node._ArmTeleopNode__input_timeout = 0.5
+    node._ArmTeleopNode__axes["x"] = RAW_MAX
+    node._ArmTeleopNode__axes_received_at["x"] = time.monotonic() - 10.0
+
+    node._ArmTeleopNode__watchdog()
+
+    velocity = node._ArmTeleopNode__velocity_publisher.messages[-1]
+    assert velocity.linear_x == 0.0
+    count = len(node._ArmTeleopNode__velocity_publisher.messages)
+    node._ArmTeleopNode__watchdog()
+    assert len(node._ArmTeleopNode__velocity_publisher.messages) == count
 
 
 def test_axis_hold_bridges_a_dropout():

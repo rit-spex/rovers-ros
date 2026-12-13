@@ -54,7 +54,7 @@ from helpers.slew import SlewLimiter
 
 # Republish an unchanged target periodically so a late hardware bridge still
 # receives it.
-TARGET_REFRESH_CYCLES = 20
+TARGET_REFRESH_CYCLES = max(1, int(round(1.0 / DT)))
 
 
 class LimitEnforcer:
@@ -95,6 +95,9 @@ class LimitEnforcer:
         self.caps = [
             float(value) for value in ARM_MOTOR_MAX_ANG_VEL[:joint_count]
         ]
+        # Control period for the ramp.  The node updates it from the measured
+        # tick period each cycle.
+        self.dt = DT
         # Per-joint fixed hold angle captured on the first cycle a joint is
         # locked.  ``None`` means the joint is free or has no reference yet.
         self.__lock_hold = [None] * joint_count
@@ -104,13 +107,12 @@ class LimitEnforcer:
         self.ramp.reset()
         self.__lock_hold = [None] * len(ARM_JOINT_NAMES)
 
-    def enforce(self, target, measured, limits, locked, requested_speed,
-                dt=DT):
+    def enforce(self, target, measured, limits, locked, requested_speed):
         """Enforce limits, locks, and the acceleration ceiling on one pose.
 
         Returns five enforced angles in ``ARM_JOINT_NAMES`` order, or
         ``None`` when the target, measurement, or lock state cannot be
-        enforced safely.
+        enforced safely.  The step size comes from ``self.dt``.
         """
         count = len(ARM_JOINT_NAMES)
         if target is None or len(target) != count:
@@ -131,16 +133,18 @@ class LimitEnforcer:
             for motor_cap in self.caps
         ]
         return self.ramp.step(
-            values, feedback, limits, locked, self.__lock_hold, caps, dt)
+            values, feedback, limits, locked, self.__lock_hold, caps,
+            self.dt)
 
-    def stop(self, limits, locked, requested_speed, measured=None, dt=DT):
+    def stop(self, limits, locked, requested_speed, measured=None):
         """Decelerate to zero and hold after the pose stream goes quiet."""
         if self.ramp.command is None:
             return None
         capture_from = self.ramp.command if measured is None else measured
         if not self.__capture_lock_holds(capture_from, locked):
             return None
-        return self.ramp.stop(limits, locked, self.__lock_hold, dt)
+        return self.ramp.stop(
+            limits, locked, self.__lock_hold, self.dt)
 
     def __capture_lock_holds(self, measured, locked):
         """Capture one fixed hold angle per newly locked joint."""
@@ -339,6 +343,7 @@ class ArmSafetyLimitsNode(Node):
             self, "_ArmSafetyLimitsNode__last_update_at", now)
         dt = max(1e-4, min(0.1, now - last_update))
         self.__last_update_at = now
+        self.enforcer.dt = dt
         # A stale producer must not keep commanding the hardware.  Once a
         # pose has been seen, decelerate to zero and hold instead of going
         # silent mid-motion.
@@ -349,7 +354,7 @@ class ArmSafetyLimitsNode(Node):
             limits, locked = self.__enforcement_policy()
             command = self.enforcer.stop(
                 limits, locked, self.__requested_speed,
-                self.__measured_angles, dt)
+                self.__measured_angles)
             if command is None:
                 return
             self.__publish_bounded_pose(command, self.__provenance_source)
@@ -361,7 +366,7 @@ class ArmSafetyLimitsNode(Node):
         # The enforcer is the only place that clamps, holds locks, or ramps.
         command = self.enforcer.enforce(
             target, self.__measured_angles,
-            limits, locked, self.__requested_speed, dt)
+            limits, locked, self.__requested_speed)
         if command is None:
             return
         # Publish the enforced pose for diagnostics, then the real targets.
@@ -457,7 +462,8 @@ class ArmSafetyLimitsNode(Node):
         payload = tuple(wrap2pi(angle) for angle in angles)
         self.__refresh_counter += 1
         # Periodically resend an unchanged frame for late subscribers.
-        force = bool(force) or self.__refresh_counter % TARGET_REFRESH_CYCLES == 0
+        force = bool(force) or (
+            self.__refresh_counter % TARGET_REFRESH_CYCLES == 0)
         edges = [
             bool(flag) != bool(previous)
             for flag, previous in zip(locked, self.__last_locked_mask)

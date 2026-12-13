@@ -258,7 +258,7 @@ def test_teleop_reference_does_not_outrun_the_safety_ramp():
         measured = measured_history.pop(0)
         controller.observe(measured)
         controller.update_teleop(
-            (0.0, TRANSLATION_SENS / DT, 0.0, 0.0, 0.0, 0.0))
+            (0.0, TRANSLATION_SENS, 0.0, 0.0, 0.0, 0.0))
         command = limiter.step(
             controller.intent_angles(), measured, limits,
             [False] * len(caps), [None] * len(caps), caps, DT)
@@ -277,8 +277,7 @@ def test_locked_joint_does_not_trip_the_teleop_stall_guard():
         controller.observe(measured)
         assert controller.update_teleop(
             (0.0, 2.0, 0.0, 0.0, 0.0, 0.0),
-            locked=locked,
-            dt=DT,
+            locked=locked
         )
         measured = list(controller.intent_angles())
         # Safety holds the locked shoulder; every other joint tracks.
@@ -297,12 +296,14 @@ def test_locked_joint_does_not_mask_a_stall_in_free_joints():
     locked = [False, True, False, False, False]
     measured = list(HOMING_TARGET)
 
-    for _ in range(120):
+    # 25 Hz needs more cycles than the old 30 Hz rate before the reference
+    # lead crosses the stall threshold; keep the loop time-based rather than
+    # tied to a rate-specific cycle count.
+    for _ in range(int(6.0 / DT)):
         controller.observe(measured)
         if not controller.update_teleop(
                 (0.0, 0.5, 0.0, 0.0, 0.0, 0.0),
-                locked=locked,
-                dt=DT):
+                locked=locked):
             break
 
     assert controller._teleop_stalled
@@ -320,13 +321,13 @@ def test_unlocking_resumes_from_the_held_angle_without_a_jump():
     for _ in range(30):
         controller.observe(measured)
         assert controller.update_teleop(
-            velocity, locked=locked, dt=DT)
+            velocity, locked=locked)
         measured = list(controller.intent_angles())
         measured[1] = HOMING_TARGET[1]
 
     locked[1] = False
     controller.observe(measured)
-    assert controller.update_teleop(velocity, locked=locked, dt=DT)
+    assert controller.update_teleop(velocity, locked=locked)
     command = controller.intent_angles()
 
     assert abs(command[1] - measured[1]) < math.radians(1.0)
@@ -344,7 +345,7 @@ def test_teleop_rotation_axes_rotate_without_translating(axis):
 
     for _ in range(30):
         controller.observe(controller.intent_angles())
-        assert controller.update_teleop(tuple(velocity), dt=DT)
+        assert controller.update_teleop(tuple(velocity))
 
     end_position = list(controller.target_frame.position())
     end_rpy = rotation_to_rpy(controller.target_frame.rotation_matrix())
@@ -536,7 +537,7 @@ def test_straight_down_teleop_stays_on_the_high_side_of_the_plane():
     for _ in range(120):
         controller.observe(controller.intent_angles())
         controller.update_teleop(
-            (0.0, 0.0, -20.0, 0.0, 0.0, 0.0), dt=DT)
+            (0.0, 0.0, -20.0, 0.0, 0.0, 0.0))
         position = controller.model.solve_forward_kinematics(
             controller.intent_angles()).position()
         assert position[2] >= -1e-6

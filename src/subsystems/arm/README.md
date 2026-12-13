@@ -55,7 +55,30 @@ src/subsystems/arm/
 | `arm_safety_limits_node` | implemented | Validates master state and is the sole writer of the five arm targets |
 | `arm_action_driver_node` | implemented | Homing, flips, zenith, guide, and the resting collapse/restore sequence |
 | `arm_master_node` | implemented | Control ownership, readiness, arm state, and authorized pose stream |
-| `arm_sniffer_node` | implemented (debug) | Read-only joint and state snapshot printer |
+| `arm_cobot_node` | implemented | Compliant manual guidance (position admittance) |
+| `arm_calibration_node` | implemented (tool) | Scripted static poses for gravity-model calibration |
+| `arm_sniffer_node` | implemented (debug) | Read-only joint, torque, hardware-state, and readiness logger |
+
+## `arm_sniffer_node`
+
+Run it directly; it is deliberately not part of a launch file:
+
+```bash
+ros2 run arm arm_sniffer_node
+```
+
+Every second it prints a two-column state block and a per-joint table. The
+state block includes the commanded enable level, E-stop, `/ARM/READY`, the
+control source, `/ARM/STATE/HARDWARE_ARMED`, the applied OpenCAN torque level,
+the authorized-pose age/source, the target-stream age, the active action,
+the locked and drive-fault joint lists, planar/flipped/zenith flags, and the
+last refused-command reason.
+
+The joint table shows measured angle, target, delta, and the age of the last
+measured sample. An age suffixed with `*` means that joint's feedback is
+older than `FEEDBACK_TIMEOUT_SEC`, which is enough to keep the arm from
+becoming ready. A `waiting` target column means the safety limits node has
+not written any target for that joint.
 
 ## Limit modes and joint locks
 
@@ -252,6 +275,53 @@ stream cannot leave the gripper creeping. Up opens toward 0 rad; down closes
 toward 90 degrees. The node tracks the measured angle whenever it is not
 jogging.
 
+## Co-bot mode
+
+`arm_cobot_node` provides compliant manual guidance on the base, shoulder,
+and elbow. It is an admittance layer over the normal position interface:
+
+1. The measured OpenCAN torque is compared with the calibrated gravity model.
+2. The residual is filtered with a 5 Hz low-pass and a 1.5 N m deadband.
+3. The controller integrates a virtual joint reference in the direction of
+   the external torque and publishes it as an `ArmJointsPose` with
+   `source="cobot"`.
+4. The master authorizes the pose and `arm_safety_limits` enforces limits,
+   locks, slew, and the 10 deg/s co-bot cap. Each primary joint is limited
+   to +/-30 deg from the pose where co-bot was entered; toggling the mode
+   off and on re-centres that window on the new measured pose.
+
+The wrist joints hold their measured angle and the gripper stays under the
+end-effector node. The basestation toggles the mode with the `cobot` arm
+command (C key). A control-source change, E-stop, readiness loss, stale
+torque, or excessive external torque stops and latches the mode off; the
+operator must toggle it again.
+
+The gravity model is loaded from `config/gravity_model.yaml`. The installed
+file is an uncalibrated CAD seed; co-bot refuses to activate with it unless
+`allow_seed_model:=true` is set. Calibrate with:
+
+```bash
+ros2 run arm arm_sniffer_node \
+    --ros-args -p joint_log_path:=/tmp/arm_calibration.csv
+
+ros2 run arm arm_calibration_node
+
+python3 src/subsystems/arm/tools/tune_gravity.py \
+    /tmp/arm_calibration.csv \
+    --output src/subsystems/arm/config/gravity_model.yaml
+```
+
+At startup `arm_calibration_node` asks whether the end effector gripper is
+installed. Pass `-p end_effector:=on` or `-p end_effector:=off` to skip the
+prompt. The selected mode is written to `/tmp/arm_calibration_mode`, and
+`tune_gravity.py` reads it by default so a wrist-only run fits the wrist mass
+without the gripper. Override it with `--end-effector on|off` when fitting a
+CSV from a different configuration.
+
+The scripted calibration grid covers shoulder 0..90 deg, elbow -60..0 deg,
+and wrist bend -30..30 deg. The wrist variation is required to separate the
+forearm and tool mass groups.
+
 ## `arm_master_node`
 
 The gate/end-effector command owner, pose arbiter, and arm-state authority.
@@ -270,14 +340,16 @@ Inputs:
 | --- | --- | --- |
 | `/ESTOP` | `std_msgs/Bool` | Clears latched poses and stops teleop motion |
 | `/ARM/COMMAND` | `std_msgs/String` | Basestation semantic commands; the action driver consumes its subset directly |
-| `/ARM/CONTROL/REQUEST` | `std_msgs/UInt8` | Control request: `0` none, `1` teleop, `2` auto (auto-pick), `3` typing |
+| `/ARM/CONTROL/REQUEST` | `std_msgs/UInt8` | Control request: `0` none, `1` teleop, `2` auto (auto-pick), `3` typing, `5` co-bot, `6` calibration |
 | `/ARM/TELEOP/CMD_VELOCITY` | `custom_interfaces/Velocity` | Teleop velocity intent |
-| `/ARM/JOINTS/REQUEST` | `custom_interfaces/ArmJointsPose` | Producer pose input; `source` is `route_planner` or `action_driver` |
+| `/ARM/JOINTS/REQUEST` | `custom_interfaces/ArmJointsPose` | Producer pose input; `source` is `route_planner`, `action_driver`, `cobot`, or `calibration` |
 | `/ARM/ACTION/ACTIVE` | `std_msgs/Int8` | Action driver substate; also the resting authority |
 | `/ARM/ACTION/TORQUE_REQUEST` | `std_msgs/Bool` | Torque intent from the action driver |
 | `/ARM/STATE/ENABLED` | `std_msgs/Bool` | Arm enable level from the global rover master |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied OpenCAN torque level from the hardware |
 | `/ARM/JOINT/CURRENT_*` | `std_msgs/Float32` | Five measured joint angles [rad] |
+| `/ARM/JOINT/TORQUE_*` | `std_msgs/Float32` | Raw CiA 402 torque for base/shoulder/elbow |
+| `/ARM/JOINT/MOTOR_CURRENT_*` | `std_msgs/Float32` | Raw CiA 402 motor current for base/shoulder/elbow |
 
 Outputs:
 
@@ -307,10 +379,13 @@ Behaviour:
   operator's lock list; it only changes which source owns motion.
 - An active action reports `action_driver` ownership; it cannot be requested
   through `/ARM/CONTROL/REQUEST`.
-- `/ARM/READY` requires no E-stop, an enabled arm, OpenCAN torque on, and
-  fresh feedback from all five measured joints. The master never publishes
-  `/ESTOP` or `/ARM/STATE/ENABLED`.
-- Teleop velocity is forwarded only while teleop owns a ready arm.
+- `/ARM/READY` requires no E-stop, an enabled arm, the hardware armed level,
+  OpenCAN torque on, and fresh feedback from all five measured joints. The
+  master never publishes `/ESTOP` or `/ARM/STATE/ENABLED`.
+- Any nonzero teleop sample on a ready, non-E-stopped arm claims teleop
+  ownership. It cancels an active action and clears the co-bot, calibration,
+  typing, and auto latches before the velocity is forwarded. Teleop is the
+  manual override, so it does not need a separate control request.
 - An action pose is authorized only while the action driver reports an active
   state; an active action blocks planner fallback.
 - The master owns joint locks and the effective limit mode, including the
@@ -480,6 +555,9 @@ Outputs:
 Shaping is owned by the node and its shared constants:
 
 - Identity per-axis signs (the basestation normalizes device orientation), deadzone with entry hysteresis, and a power curve.
+- A release sample is published immediately even if it lands inside the
+  normal control-rate window, so the stop cannot be lost when the
+  basestation's short zero burst ends.
 - A dropout hold bridges brief zero samples; an axis that stops refreshing
   is zeroed after `TELEOP_INPUT_TIMEOUT_SEC`.
 - Linear and angular vectors are scaled to unit magnitude before the
@@ -499,8 +577,8 @@ node still owns base, shoulder, and elbow.
 
 - Publishes `TEENSY_HEARTBEAT` at 10 Hz so `master_node` can consider the arm
   alive.
-- Publishes `READ_WRIST_BEND` and `READ_WRIST_TWIST` at 20 Hz with both wrists
-  pinned at `0 rad`.
+- Publishes `READ_WRIST_BEND` and `READ_WRIST_TWIST` at the arm control rate
+  with both wrists pinned at `0 rad`.
 - Follows `/ARM/STATE/ENABLED` and the raw `CAN/TX/ARM/ENABLE_ARM` frame.
 - Disables while `/ESTOP` is asserted.
 

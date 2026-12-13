@@ -3,9 +3,9 @@
 This node owns the SpaceMouse input semantics: deadzone with hysteresis,
 power curve, vector-magnitude limiting, sensitivity, and input staleness.
 The basestation applies the physical device's axis signs before the values
-reach ROS, so the sign table here is identity.  It publishes normalized
-teleop intent so the arm master and route planner never have to know which
-device produced it.
+reach ROS, so this node consumes every axis as-is and must not apply another
+sign change.  It publishes normalized teleop intent so the arm master and
+route planner never have to know which device produced it.
 
 The gripper and solenoid are deliberately not handled here.  They belong to
 ``arm_end_effector_node`` and are driven by the basestation's up/down arrow
@@ -29,7 +29,10 @@ Shaping values come from the shared constants, not ROS parameters:
   before it counts as the operator releasing the stick.
 * ``TELEOP_INPUT_TIMEOUT_SEC`` - zero an axis whose raw value stopped
   updating.
-* ``TELEOP_PUBLISH_RATE_HZ`` - republish rate.
+* ``TELEOP_PUBLISH_RATE_HZ`` - command publish cadence (once per control
+  period, triggered by the axes samples).
+* ``TELEOP_WATCHDOG_RATE_HZ`` - liveness check that publishes a zero when
+  the axis stream stops.
 
 The pure shaping helpers (``normalize``, ``AxisShaper``, ``AxisHold``,
 ``clamp_vector_norm``, ``is_stale``) live at module scope below so this one
@@ -50,9 +53,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from custom_interfaces.msg import SpaceMouseAxes, Velocity
 from helpers.arm_constants import (
-    AXIS_SIGNS,
     DEADZONE,
-    DT,
     INPUT_EXPONENT,
     METERS_PER_INCH,
     RAW_MAX,
@@ -62,6 +63,7 @@ from helpers.arm_constants import (
     SPACEMOUSE_DROPOUT_HOLD_SEC,
     TELEOP_INPUT_TIMEOUT_SEC,
     TELEOP_PUBLISH_RATE_HZ,
+    TELEOP_WATCHDOG_RATE_HZ,
     TELEOP_VELOCITY_TOPIC,
     TRANSLATION_SENS,
     ZERO_HYSTERESIS,
@@ -208,7 +210,7 @@ class ArmTeleopNode(Node):
     """Turn raw operator axes into normalized arm commands."""
 
     def __init__(self):
-        """Create the axis subscriptions, publishers, and output timer."""
+        """Create the axis subscriptions, publisher, and liveness timer."""
         super().__init__("arm_teleop")
 
         self.__load_tuning()
@@ -238,6 +240,12 @@ class ArmTeleopNode(Node):
             qos_profile=10,
         )
 
+        # One publish per control period, driven by the axes samples rather
+        # than a timer.  The watchdog is only a liveness check.
+        self.__publish_period = 1.0 / max(1.0, float(TELEOP_PUBLISH_RATE_HZ))
+        self.__last_publish_at = 0.0
+        self.__stale_published = False
+
         self.create_subscription(
             msg_type=SpaceMouseAxes,
             topic=SPACEMOUSE_AXES_TOPIC,
@@ -245,7 +253,10 @@ class ArmTeleopNode(Node):
             qos_profile=TELEOP_QOS,
         )
 
-        self.create_timer(1.0 / self.__rate_hz, self.__publish_commands)
+        self.create_timer(
+            1.0 / max(1.0, float(TELEOP_WATCHDOG_RATE_HZ)),
+            self.__watchdog,
+        )
 
     # ------------------------------------------------------------------
     # Tuning
@@ -259,7 +270,6 @@ class ArmTeleopNode(Node):
         invisible configuration surface.  The guards still protect the node
         from a bad constant edit (zero rate, negative timeout, and so on).
         """
-        self.__rate_hz = max(1.0, float(TELEOP_PUBLISH_RATE_HZ))
         self.__translation_sens = max(0.0, float(TRANSLATION_SENS))
         self.__rotation_sens = max(0.0, float(ROTATION_SENS))
         self.__deadzone = min(0.99, max(0.0, float(DEADZONE)))
@@ -272,7 +282,7 @@ class ArmTeleopNode(Node):
     # ------------------------------------------------------------------
 
     def __on_axes_received(self, msg: SpaceMouseAxes):
-        """Latch one atomic sample of every raw axis."""
+        """Latch one atomic sample of every raw axis and publish at rate."""
         now = time.monotonic()
         for axis in SPACEMOUSE_AXIS_NAMES:
             raw = int(getattr(msg, axis))
@@ -282,6 +292,32 @@ class ArmTeleopNode(Node):
                 self.__stale_axes.discard(axis)
                 self.get_logger().info(
                     f"Teleop axis '{axis}' refreshed; input live again")
+        self.__stale_published = False
+        # A release must always reach the planner.  The basestation sends
+        # only a short burst of zero samples when the stick returns to
+        # rest, so the rate gate below could otherwise swallow the only
+        # stop sample and leave the last velocity latched until the
+        # watchdog fires.  Publish an idle sample immediately instead.
+        idle = not any(self.__axes.values())
+        # Cap the moving publish cadence at the control rate; a faster
+        # basestation stream should not flood the planner with duplicate
+        # samples.
+        if idle or now - self.__last_publish_at >= self.__publish_period * 0.9:
+            self.__publish_commands()
+
+    def __watchdog(self):
+        """Publish one zero when the axis stream goes stale."""
+        if self.__stale_published:
+            return
+        now = time.monotonic()
+        stale = any(
+            is_stale(self.__axes_received_at[axis], now, self.__input_timeout)
+            for axis in SPACEMOUSE_AXIS_NAMES
+        )
+        if not stale:
+            return
+        self.__publish_commands()
+        self.__stale_published = True
 
     # ------------------------------------------------------------------
     # Command shaping
@@ -305,6 +341,11 @@ class ArmTeleopNode(Node):
                 if (received_at is not None
                         and axis not in self.__stale_axes):
                     self.__stale_axes.add(axis)
+                    # Do not replay the pre-dropout value when the link
+                    # returns: the first sample after an outage is a fresh
+                    # operator input, not a dropout to bridge.
+                    self.__axis_holds[axis].reset()
+                    self.__shapers[axis].reset()
                     self.get_logger().warning(
                         f"Teleop axis '{axis}' is stale; commanding zero")
             else:
@@ -316,7 +357,7 @@ class ArmTeleopNode(Node):
         raw = self.__fresh_axes()
         return {
             axis: self.__shapers[axis].process(
-                normalize(raw[axis] * AXIS_SIGNS[axis], RAW_MAX))
+                normalize(raw[axis], RAW_MAX))
             for axis in SPACEMOUSE_AXIS_NAMES
         }
 
@@ -331,11 +372,10 @@ class ArmTeleopNode(Node):
 
         velocity = Velocity()
 
-        # Sensitivity is defined per control cycle; the ROS command is m/s,
-        # so convert at this boundary.
-        translation = (
-            self.__translation_sens / DT * METERS_PER_INCH)
-        rotation = self.__rotation_sens / DT
+        # Sensitivity is already a physical rate; the ROS command is m/s, so
+        # only the inch-to-metre conversion happens at this boundary.
+        translation = self.__translation_sens * METERS_PER_INCH
+        rotation = self.__rotation_sens
         velocity.linear_x = linear[0] * translation
         velocity.linear_y = linear[1] * translation
         velocity.linear_z = linear[2] * translation
@@ -344,6 +384,7 @@ class ArmTeleopNode(Node):
         velocity.angular_z = angular[2] * rotation
 
         self.__velocity_publisher.publish(velocity)
+        self.__last_publish_at = time.monotonic()
 
     def run(self):
         """Spin the node until it is shut down."""

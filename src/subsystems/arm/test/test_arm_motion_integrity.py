@@ -361,7 +361,7 @@ class Rig:
             self.driver.admitted = self.driver.active
         if command is not None:
             self.driver._on_command(String(data=command))
-        self.driver._update()
+        self.driver._update(DT)
 
         pose = self._latest_pose()
         active = self._latest_active()

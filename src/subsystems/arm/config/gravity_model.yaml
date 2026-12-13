@@ -1,0 +1,30 @@
+version: 1
+source: cad_seed
+raw_per_nm: 19.607843137254903
+shoulder_scales:
+  upper: 1.0
+  forearm: 1.0
+  tool: 1.0
+elbow_scales:
+  forearm: 1.0
+  tool: 1.0
+bias_raw:
+  base: 0.0
+  shoulder: 0.0
+  elbow: 0.0
+groups:
+  upper:
+    mass_kg: 2.3
+    upper_distance_m: 0.4547304347826087
+    forearm_distance_m: 0.0
+    tool_distance_m: 0.0
+  forearm:
+    mass_kg: 1.45
+    upper_distance_m: 0.0
+    forearm_distance_m: 0.2447
+    tool_distance_m: 0.0
+  tool:
+    mass_kg: 1.9100000000000001
+    upper_distance_m: 0.0
+    forearm_distance_m: 0.0
+    tool_distance_m: 0.10108586387434555
