@@ -371,11 +371,21 @@ def test_send_angle_rejects_a_full_turn():
     assert node.sent is None
 
 
-def test_send_angle_allows_just_inside_a_full_turn():
+def test_send_angle_allows_a_target_inside_the_calibrated_window():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.send_angle(ArmJoint.BASE, math.tau - 0.01)
+    handler.send_angle(ArmJoint.SHOULDER, 0.5)
     assert node.sent is not None
+
+
+def test_send_angle_rejects_a_target_outside_the_calibrated_window():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    # -0.01 rad is within +/-360 deg but below the shoulder's 2-degree limit.
+    handler.send_angle(ArmJoint.SHOULDER, -0.01)
+    assert node.sent is None
+    assert any(
+        "calibrated window" in text for text in node.logger.messages)
 
 
 def test_set_mode_writes_one_byte_to_0x6060():

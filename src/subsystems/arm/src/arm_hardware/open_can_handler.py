@@ -180,7 +180,6 @@ class OPEN_CAN:
 
     # Default object index for each high-level operation.
     COMMAND_OBJECT = {
-        ID.ENABLE: OBJECT.CONTROLWORD,
         ID.SET_MAX_SPEED: OBJECT.PROFILE_VELOCITY,
         ID.SET_POSITION: OBJECT.TARGET_POSITION,
         ID.READ_POSITION: OBJECT.POSITION_ACTUAL,
@@ -202,7 +201,6 @@ class OPEN_CAN:
 
     # SDO command specifier for each high-level operation.
     COMMAND_SDO = {
-        ID.ENABLE: MESSAGE_TYPE.WRITE_2,
         ID.SET_MAX_SPEED: MESSAGE_TYPE.WRITE_4,
         ID.SET_POSITION: MESSAGE_TYPE.WRITE_4,
         ID.SET_VELOCITY: MESSAGE_TYPE.WRITE_4,
@@ -224,7 +222,6 @@ class OPEN_CAN:
 
     # Number of payload bytes written for each write operation.
     PAYLOAD_SIZE = {
-        ID.ENABLE: 2,
         ID.SET_MAX_SPEED: 4,
         ID.SET_POSITION: 4,
         ID.SET_VELOCITY: 4,
@@ -306,11 +303,6 @@ class OpenCanHandler:
             payload = [0, 0, 0, 0]
         else:
             payload_size = OPEN_CAN.PAYLOAD_SIZE[message_type]
-            if message_type == OPEN_CAN.ID.ENABLE:
-                # Controlword: ENABLE_CONTROLWORD enables operation, 0
-                # disables the drive.  The enable level is re-sent each tick;
-                # a faulted drive must be fault-reset separately.
-                value = OPEN_CAN.ENABLE_CONTROLWORD if value else 0
             value = int(value)
             payload = [
                 (value >> (8 * byte)) & 0xFF
@@ -353,11 +345,13 @@ class OpenCanHandler:
         return message_id
 
     def send_angle(self, motor_idx: ArmJoint, angle: float) -> None:
-        """Write a target position in ticks to object 0x607A.
+        """Write a validated target position in ticks to object 0x607A.
 
-        Rejects non-finite angles and any target at or beyond one full
-        revolution (|angle| >= 360 deg); OpenCAN positions are single-turn
-        values, so a larger command would wrap or overflow unexpectedly.
+        Rejects non-finite angles, any target at or beyond one full
+        revolution, and any converted tick outside the motor's calibrated
+        window.  The window is the same envelope the hardware node applies
+        via ``hardware_angle_limits``; checking ticks here is what makes a
+        past-180-degree or multi-turn position consistent.
         """
         if not math.isfinite(angle):
             self._node.get_logger().error(
@@ -369,14 +363,26 @@ class OpenCanHandler:
                 f"{motor_idx}: OpenCAN targets must stay within "
                 f"+/-360 deg")
             return
-        message_id = self._get_message_id(motor_idx)
-        if message_id is None:
+        ticks = self._radians_to_ticks(motor_idx, angle)
+        if not self._tick_within_window(motor_idx, ticks):
+            lower, upper = self._tick_window(motor_idx)
+            self._node.get_logger().error(
+                f"Refusing target {math.degrees(angle):.1f} deg "
+                f"({ticks} ticks) for {motor_idx}: outside the calibrated "
+                f"window [{lower:.0f}, {upper:.0f}] ticks")
             return
-        self._send_command(
-            message_id,
-            self._radians_to_ticks(motor_idx, angle),
-            OPEN_CAN.ID.SET_POSITION,
-        )
+        self._send_position_ticks(motor_idx, ticks)
+
+    def _tick_window(self, motor_idx: ArmJoint) -> tuple[float, float]:
+        """Return the motor's calibrated tick window, low to high."""
+        params = ARM_MOTOR_PARAMS[motor_idx]
+        return tuple(sorted(
+            (params.tick_lower_limit, params.tick_upper_limit)))
+
+    def _tick_within_window(self, motor_idx: ArmJoint, ticks: int) -> bool:
+        """Return True when *ticks* is inside the calibrated window."""
+        lower, upper = self._tick_window(motor_idx)
+        return lower <= ticks <= upper
 
     def hold_position(self, motor_idx: ArmJoint, angle: float) -> None:
         """Write a measured angle back as the target to hold the pose.
@@ -384,9 +390,15 @@ class OpenCanHandler:
         This is the arm-side E-stop/disable hold.  It writes the target
         position directly instead of going through the safety limits node,
         because a hold must still reach the drive when the node has stopped
-        accepting new motion targets.
+        accepting new motion targets.  The measured angle may be outside the
+        normal target window, so the calibrated tick check is skipped.
         """
-        self.send_angle(motor_idx, angle)
+        if not math.isfinite(angle):
+            self._node.get_logger().error(
+                f"Refusing non-finite hold angle for {motor_idx}")
+            return
+        self._send_position_ticks(
+            motor_idx, self._radians_to_ticks(motor_idx, angle))
 
     def _send_position_ticks(
         self, motor_idx: ArmJoint, ticks: int
@@ -543,18 +555,18 @@ class OpenCanHandler:
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.
 
-        Enabling writes the CiA 402 controlword (0x6040) and then each
-        motor's profile-velocity limit (0x6081).  Disabling writes a zero
-        controlword.  The hardware node re-sends the enable level while it
-        is holding an E-stop or disable pose, so a frame dropped during the
-        stop cannot leave a motor latched off or let the arm sag.
+        Enabling writes each drive's configured enable controlword (0x6040)
+        and then its profile-velocity limit (0x6081).  Disabling writes a
+        zero controlword.  The hardware node re-sends the enable level while
+        it is holding an E-stop or disable pose, so a frame dropped during
+        the stop cannot leave a motor latched off or let the arm sag.
 
         This does not run the full CiA 402 shutdown/switch-on sequence; a
         drive that is faulted must be fault-reset separately.
         """
-        value = int32(1) if enabled else int32(0)
-        for message_id in JOINT_MESSAGE_IDS.values():
-            self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
+        value = OPEN_CAN.ENABLE_CONTROLWORD if enabled else 0
+        for motor_idx in JOINT_MESSAGE_IDS:
+            self.set_controlword_for(motor_idx, value)
 
         if not enabled:
             return
