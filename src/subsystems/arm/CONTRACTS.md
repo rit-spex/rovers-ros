@@ -423,19 +423,26 @@ final defense-in-depth layer, not a policy owner.
   faulted or has dropped out of Operation Enabled; an empty array means
   healthy.
 - MUST publish `/ARM/STATE/HARDWARE_ARMED` true only after every OpenCAN
-  drive has confirmed mode 7, the interpolation period, and Operation
+  drive has confirmed its configured mode (and, for IP drives, the
+  interpolation period) and Operation
   Enabled; the arm master MUST include it in `/ARM/READY`.
 - MUST retry a failed enable sequence while the enable level is still
   requested and no drive is faulted, without requiring a new operator edge.
 - MUST re-arm after a successful explicit fault reset when the enable level
   is still requested.
-- MUST NOT arm a drive until every OpenCAN drive reports mode 7 and
+- MUST NOT arm a drive until every OpenCAN drive reports the mode it is
+  configured for (`MOTOR_PP_JOINTS` drives report mode 1, the rest mode 7) and
   Operation Enabled, and MUST NOT preload a cached position tick that is
   older than the feedback timeout.
-- MUST confirm the configured `0x60C2` interpolation period before arming.
+- MUST confirm the configured `0x60C2` interpolation period on every IP drive
+  before arming.
 - MUST stream `0x60C1:01` every control cycle while IP mode is active, even
   when the target is unchanged, so the drive's interpolation buffer cannot
-  starve.
+  starve. Profile Position drives instead receive one `0x607A` write per new
+  target.
+- MUST keep the Profile Position drives in mode 1 even while the arm is
+  disabled or a fault is latched, so a drive that boots in the wrong mode can
+  be reconfigured and fault-reset.
 - MUST run the explicit `/ARM/HARDWARE/FAULT_RESET` sequence only while the
   arm is disabled, torque is enabled, and E-stop is clear.
 - MUST reject non-finite targets.

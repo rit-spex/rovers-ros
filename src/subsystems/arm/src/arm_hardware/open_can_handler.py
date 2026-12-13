@@ -17,10 +17,12 @@ velocity, torque, current, DC-link voltage, status, and error code.  Vendor
 specific objects (for example motor temperature) can be read with
 :meth:`OpenCanHandler.request_object` / :meth:`OpenCanHandler.decode_raw`.
 
-The base, shoulder, and elbow run Interpolated Position (IP) mode.  Target
+The shoulder and elbow run Interpolated Position (IP) mode.  Target
 positions are streamed through the interpolated data record (0x60C1) and the
 drive interpolates between them over the time configured in 0x60C2, which
-matches the arm control period.
+matches the arm control period.  The base drive latches a fault in IP mode,
+so it is temporarily run in Profile Position (0x607A, mode 1) exactly as
+feature/stable-arm-2 did; see ``MOTOR_PP_JOINTS``.
 
 This handler is joint agnostic: every OpenCAN motor is driven through the
 same path, using the calibration entry for that motor.  It knows nothing
@@ -38,6 +40,13 @@ from helpers.arm_constants import (
     MOTOR_FOR_MESSAGE,
     MOTOR_INTERPOLATION_TIME_EXPONENT,
     MOTOR_INTERPOLATION_TIME_VALUE,
+    MOTOR_MAX_ACCEL_RAD_S2,
+    MOTOR_MAX_DECEL_RAD_S2,
+    MOTOR_PP_CONTROLWORD,
+    MOTOR_PP_JOINTS,
+    MOTOR_PP_PROFILE_MODE,
+    MOTOR_PROFILE_ACCEL_RAD_S2,
+    MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
 )
 from constants.CAN_constants import (
@@ -148,6 +157,10 @@ class OPEN_CAN:
     # enable sequence writes 0x06 -> 0x07 -> 0x0F -> 0x1F.
     ENABLE_CONTROLWORD = 0x1F
 
+    # Enable/interpolate controlword for joints that run Profile Position
+    # instead of IP mode (see ``MOTOR_PP_JOINTS``).
+    PP_CONTROLWORD = MOTOR_PP_CONTROLWORD
+
     # Derived byte views for the original API.  These are computed from
     # OBJECT so the legacy names cannot drift from the canonical indices.
     class OPCODE_LSB:
@@ -252,6 +265,24 @@ class OpenCanHandler:
     def __init__(self, node):
         """Attach the handler to the ROS node that owns its topics."""
         self._node = node
+        # Joints whose drive runs Profile Position instead of IP mode.
+        self._pp_joints = frozenset(MOTOR_PP_JOINTS)
+
+    def is_pp(self, motor_idx: ArmJoint) -> bool:
+        """Return True when this joint's drive runs Profile Position."""
+        return motor_idx in self._pp_joints
+
+    def expected_mode(self, motor_idx: ArmJoint) -> int:
+        """Return the 0x6060 mode this joint is configured for."""
+        if self.is_pp(motor_idx):
+            return MOTOR_PP_PROFILE_MODE
+        return MOTOR_PROFILE_MODE
+
+    def enable_controlword(self, motor_idx: ArmJoint) -> int:
+        """Return the controlword that enables this joint in its mode."""
+        if self.is_pp(motor_idx):
+            return OPEN_CAN.PP_CONTROLWORD
+        return OPEN_CAN.ENABLE_CONTROLWORD
 
     # ------------------------------------------------------------------
     # Internal: SDO frame packing
@@ -382,15 +413,18 @@ class OpenCanHandler:
         )
 
     def send_angle(self, motor_idx: ArmJoint, angle: float) -> None:
-        """Write a target position in ticks to the interpolated data record.
+        """Write a motion target in the object this joint's mode consumes.
 
-        The arm runs Interpolated Position (IP) mode, so every target goes
-        to 0x60C1 subindex 1.  There is deliberately no motion fallback to
-        0x607A: if the drive did not enter IP mode the streamed target is
-        ignored and the enable-time mode read-back/log reports it.  (The
-        separate :meth:`set_target_position` guard only writes the measured
-        pose to 0x607A so a wrong-mode controlword cannot move to zero.)
+        IP joints stream 0x60C1 subindex 1 at the control rate.  Profile
+        Position joints (``MOTOR_PP_JOINTS``) write 0x607A on each new
+        target; that is the feature/stable-arm-2 path kept for the base
+        drive.  There is still no silent fallback between the two: the mode
+        the drive reports decides which object is written.
         """
+        if self.is_pp(motor_idx):
+            self._send_position_target(
+                motor_idx, angle, OPEN_CAN.ID.SET_POSITION)
+            return
         self._send_position_target(
             motor_idx, angle, OPEN_CAN.ID.SET_INTERPOLATED_POSITION,
             subindex=1)
@@ -450,6 +484,11 @@ class OpenCanHandler:
         accepting new motion targets.  The measured angle may be outside the
         normal target window, so the calibrated tick check is skipped.
         """
+        if self.is_pp(motor_idx):
+            self._send_position_target(
+                motor_idx, angle, OPEN_CAN.ID.SET_POSITION,
+                enforce_limits=False)
+            return
         self._send_position_target(
             motor_idx, angle, OPEN_CAN.ID.SET_INTERPOLATED_POSITION,
             subindex=1, enforce_limits=False)
@@ -587,42 +626,69 @@ class OpenCanHandler:
             MOTOR_INTERPOLATION_TIME_EXPONENT,
         )
 
+    def configure_pp_profile(self, motor_idx: ArmJoint) -> None:
+        """Configure one Profile Position drive like feature/stable-arm-2.
+
+        Writes the mode plus the velocity and acceleration limits the drive's
+        own trajectory generator needs, because IP mode no longer writes
+        them.  Without them a Profile Position joint would move at whatever
+        ramp the drive happens to have stored.
+        """
+        ticks = abs(ARM_MOTOR_PARAMS[motor_idx].ticks_per_rad)
+        self.set_mode(motor_idx, MOTOR_PP_PROFILE_MODE)
+        self.set_profile_velocity(
+            motor_idx, ARM_MOTOR_PARAMS[motor_idx].max_speed)
+        self.set_profile_acceleration(
+            motor_idx, int(MOTOR_PROFILE_ACCEL_RAD_S2 * ticks))
+        self.set_profile_deceleration(
+            motor_idx, int(MOTOR_PROFILE_DECEL_RAD_S2 * ticks))
+        self.set_max_acceleration(
+            motor_idx, int(MOTOR_MAX_ACCEL_RAD_S2 * ticks))
+        self.set_max_deceleration(
+            motor_idx, int(MOTOR_MAX_DECEL_RAD_S2 * ticks))
+
     def configure_profiles(self) -> None:
-        """Configure IP mode on every OpenCAN motor in one burst.
+        """Configure every OpenCAN motor in the mode assigned to it.
 
         This is a convenience helper for tests and one-shot configuration.
         The hardware node's enable path paces the same writes across control
-        cycles so the drive confirms mode 7 before 0x1F is asserted.
+        cycles so each drive confirms its mode before the enable controlword
+        is asserted.
 
-        The profile/max acceleration objects are deliberately not written:
-        IP mode uses the interpolation period as its trajectory ramp, and
-        skipping them keeps the enable-time SDO burst small.
+        IP joints get mode 7 and the interpolation period; the joints in
+        ``MOTOR_PP_JOINTS`` get mode 1 and their profile limits.  The IP
+        profile/max acceleration objects are deliberately not written: IP
+        mode uses the interpolation period as its trajectory ramp.
         """
         for motor_idx in JOINT_MESSAGE_IDS:
-            self.apply_ip_mode(motor_idx)
+            if self.is_pp(motor_idx):
+                self.configure_pp_profile(motor_idx)
+            else:
+                self.apply_ip_mode(motor_idx)
 
     def _set_enabled(
         self, enabled: bool, motor_idx: ArmJoint | None = None
     ) -> None:
         """Write the enable controlword to one motor or all of them."""
-        value = 1 if enabled else 0
-        if motor_idx is not None:
-            message_id = self._get_message_id(motor_idx)
+        joints = (
+            (motor_idx,) if motor_idx is not None
+            else tuple(JOINT_MESSAGE_IDS))
+        for joint in joints:
+            message_id = self._get_message_id(joint)
             if message_id is None:
-                return
-            self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
-            return
-        for message_id in JOINT_MESSAGE_IDS.values():
-            self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
+                continue
+            value = self.enable_controlword(joint) if enabled else 0
+            self._send_command(
+                message_id, value, OPEN_CAN.ID.SET_CONTROLWORD)
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.
 
-        Enabling writes the IP-mode enable controlword (0x1F); disabling
-        writes a zero controlword.  The hardware node re-sends the enable
-        level while it is holding an E-stop or disable pose, so a frame
-        dropped during the stop cannot leave a motor latched off or let the
-        arm sag.
+        Enabling writes each joint's mode-specific enable controlword (0x1F
+        for IP, 0x2F for Profile Position); disabling writes a zero
+        controlword.  The hardware node re-sends the enable level while it
+        is holding an E-stop or disable pose, so a frame dropped during the
+        stop cannot leave the motor latched off or let the arm sag.
 
         This does not run the full CiA 402 shutdown/switch-on sequence; a
         drive that is faulted must be fault-reset separately.

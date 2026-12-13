@@ -81,6 +81,12 @@ FAULT_RESET_ATTEMPTS = 3
 # gate motion or retry.
 PROFILE_DIAG_DELAY_CYCLES = 3
 
+# How often the Profile Position self-heal re-applies mode 1 when a drive is
+# not reporting the mode it is configured for.  It runs even while the arm is
+# disabled and faulted, so a drive that boots in the wrong mode can be fixed
+# before the fault is reset.
+PP_ENFORCE_PERIOD_SEC = 1.0
+
 
 class ArmHardwareNode(Node):
     """Bridge the arm ROS topics to the motor backends over CAN."""
@@ -151,6 +157,15 @@ class ArmHardwareNode(Node):
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
         self.__motors_statusword = {
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        # Last 0x6061 mode display per drive.  Used by the Profile Position
+        # self-heal and the mode-change warning.
+        self.__motors_mode = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self.__pp_enforce_at = 0.0
+        self.__pp_mode_logged = set()
+        # Joints whose Profile Position ramp objects have been written since
+        # the last mode change.  Re-sends then only need the mode itself.
+        self.__pp_profile_configured = set()
         self.__health_poll_counter = HEALTH_POLL_CYCLES // 2
         self.__motors_torque = {
             index: float("nan") for index in PRIMARY_ARM_JOINTS}
@@ -522,6 +537,15 @@ class ArmHardwareNode(Node):
             return
 
         if self.__open_can.handles(motor_idx):
+            if self.__open_can.is_pp(motor_idx):
+                # Profile Position follows 0x607A: write each new target as
+                # it arrives.  There is no interpolation buffer to keep
+                # primed, so a repeated target is not re-sent.
+                if self.__motors_target_angles[motor_idx] == target_angle:
+                    return
+                self.__open_can.send_angle(motor_idx, target_angle)
+                self.__motors_target_angles[motor_idx] = target_angle
+                return
             # Cache the validated target.  The 25 Hz stream sends 0x60C1
             # every control cycle, so a steady target is not deduplicated
             # away and the drive's interpolation buffer stays primed.
@@ -544,21 +568,25 @@ class ArmHardwareNode(Node):
         self.__motors_target_angles[motor_idx] = target_angle
 
     def __stream_opencan_targets(self):
-        """Write a target (or measured hold) to 0x60C1 every control cycle.
+        """Write an IP target (or measured hold) to 0x60C1 every cycle.
 
         IP mode consumes a point from 0x60C1 each interpolation period.  The
         topic callback only caches the newest target, so a steady target is
         still streamed at the control rate instead of being deduplicated
         away.  When no target is cached (for example immediately after the
         enable seed), stream the fresh measured tick so the interpolation
-        buffer keeps a zero-motion point.  Only a fully enabled, IP-confirmed
-        arm streams.
+        buffer keeps a zero-motion point.  Only a fully enabled, mode-confirmed
+        arm streams, and only joints that run IP mode.
         """
         if not self.arm_enabled or not self.__hold_ready:
             return
         if self.__ip_enable_step >= 0 or self.__fault_reset_step >= 0:
             return
         for motor_idx in JOINT_MESSAGE_IDS:
+            if self.__open_can.is_pp(motor_idx):
+                # Profile Position only acts on a new 0x607A target; the
+                # topic callback already wrote it.
+                continue
             target = self.__motors_target_angles[motor_idx]
             if math.isfinite(target):
                 self.__open_can.send_angle(motor_idx, float(target))
@@ -651,10 +679,20 @@ class ArmHardwareNode(Node):
             if not self.__torque_enabled:
                 self.__open_can.set_enabled(False)
                 return
-            preloaded = self.__preload_pp_targets()
+            guarded = self.__preload_pp_targets()
             for motor_idx in JOINT_MESSAGE_IDS:
-                if motor_idx in preloaded:
-                    self.__open_can.set_enabled_for(motor_idx, True)
+                if self.__open_can.is_pp(motor_idx):
+                    # 0x607A is this joint's motion target, so the guard
+                    # above skipped it.  Writing the measured pose here
+                    # would overwrite the commanded target once a second and
+                    # stall the joint; only re-assert the controlword.
+                    self.__open_can.set_controlword_for(
+                        motor_idx,
+                        self.__open_can.enable_controlword(motor_idx))
+                elif motor_idx in guarded:
+                    self.__open_can.set_controlword_for(
+                        motor_idx,
+                        self.__open_can.enable_controlword(motor_idx))
                 else:
                     # No fresh measured tick, so there is no safe 0x607A
                     # guard for this drive.  Hold it with interpolation
@@ -728,11 +766,59 @@ class ArmHardwareNode(Node):
             self.request_position()
         # Per-motor gating: one silent drive must not stop the hold from
         # being re-asserted on the other two.
-        value = 0x1F if self.__hold_ready else 0x0F
+        ip_value = 0x1F if self.__hold_ready else 0x0F
         for motor_idx in JOINT_MESSAGE_IDS:
             if self.__fresh_open_can_ticks(motor_idx) is None:
                 continue
-            self.__open_can.set_controlword_for(motor_idx, value)
+            if self.__open_can.is_pp(motor_idx):
+                # Profile Position needs its set-point bit asserted, exactly
+                # as the feature/stable-arm-2 hold did.
+                self.__open_can.set_controlword_for(
+                    motor_idx,
+                    self.__open_can.enable_controlword(motor_idx))
+                continue
+            self.__open_can.set_controlword_for(motor_idx, ip_value)
+
+    def __enforce_pp_modes(self):
+        """Keep the Profile Position joints in their configured mode.
+
+        The base drive faults when it is left in IP mode, and the enable
+        sequence refuses to run while a fault is latched.  Without this
+        self-heal a drive that boots in the wrong mode could never be
+        reconfigured and its fault could never be cleared.  It therefore
+        runs while the arm is disabled and even while a fault is set.
+        """
+        if self.__ip_enable_step >= 0 or self.__fault_reset_step >= 0:
+            return
+        now = time.monotonic()
+        if now < self.__pp_enforce_at:
+            return
+        self.__pp_enforce_at = now + PP_ENFORCE_PERIOD_SEC
+        for motor_idx in JOINT_MESSAGE_IDS:
+            if not self.__open_can.is_pp(motor_idx):
+                continue
+            if (self.__motors_mode.get(motor_idx)
+                    == self.__open_can.expected_mode(motor_idx)):
+                continue
+            if motor_idx not in self.__pp_mode_logged:
+                self.__pp_mode_logged.add(motor_idx)
+                self.get_logger().info(
+                    f"{motor_idx.name} running Profile Position "
+                    f"(mode {self.__open_can.expected_mode(motor_idx)}, "
+                    f"controlword "
+                    f"0x{self.__open_can.enable_controlword(motor_idx):02X})")
+            if motor_idx not in self.__pp_profile_configured:
+                # First pass (or a fresh mode change) needs the drive's
+                # velocity/acceleration limits as well as the mode.
+                self.__open_can.configure_pp_profile(motor_idx)
+                self.__pp_profile_configured.add(motor_idx)
+            else:
+                # Unconfirmed retries only need the mode; re-sending the
+                # whole limit set every second would flood an unresponsive
+                # SDO server with aborts.
+                self.__open_can.set_mode(
+                    motor_idx, self.__open_can.expected_mode(motor_idx))
+            self.__open_can.request_modes(motor_idx)
 
     def __fresh_open_can_ticks(self, motor_idx: ArmJoint) -> int | None:
         """Return fresh raw 0x6064 ticks for one OpenCAN joint, else None.
@@ -777,9 +863,14 @@ class ArmHardwareNode(Node):
                     continue
                 # Use the raw 0x6064 value: no radian round-trip, no
                 # single-turn clamp, and no offset loss on a multi-turn
-                # or past-180-degree power-on position.
+                # or past-180-degree power-on position.  The write goes to
+                # 0x60C1 for IP joints and 0x607A for Profile Position ones.
                 self.__motors_target_angles[motor_idx] = float("nan")
-                self.__open_can.hold_ticks(motor_idx, ticks)
+                if self.__open_can.is_pp(motor_idx):
+                    self.__open_can.set_target_position_ticks(
+                        motor_idx, ticks)
+                else:
+                    self.__open_can.hold_ticks(motor_idx, ticks)
             elif motor_idx in STANDARD_CAN_ANGLE_SIGNALS:
                 self.__motors_target_angles[motor_idx] = float("nan")
                 if self.__send_standard_angle(motor_idx, float(measured)):
@@ -796,9 +887,16 @@ class ArmHardwareNode(Node):
         Returns the set of joints whose guard was written from fresh
         feedback.  A joint without a fresh sample must not receive 0x1F
         afterwards: bit 4 there would act on an unguarded 0x607A.
+
+        Profile Position joints are skipped: 0x607A is their motion target,
+        so rewriting it here with the measured pose once a second would
+        overwrite the commanded target and stall the joint.  Their hold is
+        written by :meth:`__target_measured_positions` instead.
         """
         preloaded = set()
         for motor_idx in JOINT_MESSAGE_IDS:
+            if self.__open_can.is_pp(motor_idx):
+                continue
             ticks = self.__fresh_open_can_ticks(motor_idx)
             if ticks is not None:
                 self.__open_can.set_target_position_ticks(motor_idx, ticks)
@@ -875,12 +973,21 @@ class ArmHardwareNode(Node):
             return
         if self.__ip_enable_step == 1:
             for motor_idx in JOINT_MESSAGE_IDS:
-                self.__open_can.set_mode(motor_idx, MOTOR_PROFILE_MODE)
+                if self.__open_can.is_pp(motor_idx):
+                    # Mode plus the profile limits the drive's own
+                    # trajectory generator needs.
+                    self.__open_can.configure_pp_profile(motor_idx)
+                    self.__pp_profile_configured.add(motor_idx)
+                else:
+                    self.__open_can.set_mode(motor_idx, MOTOR_PROFILE_MODE)
             self.__ip_enable_step = 2
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
             return
         if self.__ip_enable_step == 2:
             for motor_idx in JOINT_MESSAGE_IDS:
+                if self.__open_can.is_pp(motor_idx):
+                    # Profile Position has no interpolation period.
+                    continue
                 self.__open_can.set_interpolation_time(
                     motor_idx,
                     MOTOR_INTERPOLATION_TIME_VALUE,
@@ -905,9 +1012,9 @@ class ArmHardwareNode(Node):
                 missing = ", ".join(
                     motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
                     if self.__ip_mode_seen.get(motor_idx)
-                    != MOTOR_PROFILE_MODE)
+                    != self.__open_can.expected_mode(motor_idx))
                 self.__ip_enable_failed(
-                    f"IP mode not confirmed on {missing}")
+                    f"Drive mode not confirmed on {missing}")
                 return
             faulted = [
                 motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
@@ -933,17 +1040,19 @@ class ArmHardwareNode(Node):
             if not self.__ip_interp_confirmed():
                 missing = ", ".join(
                     motor_idx.name for motor_idx in JOINT_MESSAGE_IDS
-                    if self.__ip_interp_seen.get(motor_idx, {}).get(1)
-                    != MOTOR_INTERPOLATION_TIME_VALUE
-                    or self.__ip_interp_seen.get(motor_idx, {}).get(2)
-                    != MOTOR_INTERPOLATION_TIME_EXPONENT)
+                    if not self.__open_can.is_pp(motor_idx)
+                    and (self.__ip_interp_seen.get(motor_idx, {}).get(1)
+                         != MOTOR_INTERPOLATION_TIME_VALUE
+                         or self.__ip_interp_seen.get(motor_idx, {}).get(2)
+                         != MOTOR_INTERPOLATION_TIME_EXPONENT))
                 self.__ip_enable_failed(
                     f"Interpolation period not confirmed on {missing}")
                 return
-            # Mode 7 and the 40 ms period are active.  Seed 0x60C1 with the
+            # Mode 7 and the 50 ms period are active.  Seed 0x60C1 with the
             # measured pose.  A second identical seed is written on the next
             # step, one interpolation period apart, so a multi-point
-            # FIFO/spline buffer has a valid P(n-1) before 0x1F.
+            # FIFO/spline buffer has a valid P(n-1) before 0x1F.  Profile
+            # Position joints get the same measured pose in 0x607A.
             self.__target_measured_positions()
             self.__ip_enable_step = 6
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
@@ -958,7 +1067,10 @@ class ArmHardwareNode(Node):
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
             return
         if self.__ip_enable_step == 7:
-            self.__open_can.set_controlword(0x1F)
+            for motor_idx in JOINT_MESSAGE_IDS:
+                self.__open_can.set_controlword_for(
+                    motor_idx,
+                    self.__open_can.enable_controlword(motor_idx))
             self.__ip_enable_step = 8
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
             return
@@ -1001,19 +1113,21 @@ class ArmHardwareNode(Node):
             f"Unknown IP enable step {self.__ip_enable_step}")
 
     def __ip_mode_confirmed(self) -> bool:
-        """Return True when every drive reported mode 7 in 0x6061."""
+        """Return True when every drive reported its configured mode."""
         return all(
-            self.__ip_mode_seen.get(motor_idx) == MOTOR_PROFILE_MODE
+            self.__ip_mode_seen.get(motor_idx)
+            == self.__open_can.expected_mode(motor_idx)
             for motor_idx in JOINT_MESSAGE_IDS)
 
     def __ip_interp_confirmed(self) -> bool:
-        """Return True when every drive reported the configured 0x60C2."""
+        """Return True when every IP drive reported the configured 0x60C2."""
         return all(
             self.__ip_interp_seen.get(motor_idx, {}).get(1)
             == MOTOR_INTERPOLATION_TIME_VALUE
             and self.__ip_interp_seen.get(motor_idx, {}).get(2)
             == MOTOR_INTERPOLATION_TIME_EXPONENT
-            for motor_idx in JOINT_MESSAGE_IDS)
+            for motor_idx in JOINT_MESSAGE_IDS
+            if not self.__open_can.is_pp(motor_idx))
 
     def __ip_enable_failed(self, reason: str):
         """Hold on 0x0F and schedule another enable attempt."""
@@ -1246,18 +1360,25 @@ class ArmHardwareNode(Node):
             f"{motor_idx.name} angle {math.degrees(angle):.1f} deg")
 
     def __handle_profile_diagnostic(self, motor_idx, can_message) -> bool:
-        """Log one enable-time mode/interpolation read-back, if it matches."""
+        """Track mode/interpolation read-back and log mode changes only."""
         mode = self.__open_can.decode_modes(can_message)
         if mode is not None:
+            previous = self.__motors_mode.get(motor_idx)
+            self.__motors_mode[motor_idx] = mode
             if self.__ip_enable_step >= 0:
                 self.__ip_mode_seen[motor_idx] = mode
-            if mode == MOTOR_PROFILE_MODE:
-                self.get_logger().info(
-                    f"{motor_idx.name} mode display: {mode} (IP)")
-            else:
-                self.get_logger().warning(
-                    f"{motor_idx.name} mode display {mode}, expected "
-                    f"{MOTOR_PROFILE_MODE} (IP)")
+            expected = self.__open_can.expected_mode(motor_idx)
+            if mode != previous:
+                if mode != expected:
+                    # The drive lost its mode; the ramp objects are likely
+                    # gone too (power cycle), so re-apply the full profile.
+                    self.__pp_profile_configured.discard(motor_idx)
+                if mode == expected:
+                    self.get_logger().info(
+                        f"{motor_idx.name} mode {mode} confirmed")
+                else:
+                    self.get_logger().warning(
+                        f"{motor_idx.name} mode {mode}, expected {expected}")
             return True
 
         supported = self.__open_can.decode_supported_modes(can_message)
@@ -1266,7 +1387,8 @@ class ArmHardwareNode(Node):
             self.get_logger().info(
                 f"{motor_idx.name} supported drive modes: "
                 f"0x{supported:02X} ({modes})")
-            if not supported & (1 << 6):
+            if (not self.__open_can.is_pp(motor_idx)
+                    and not supported & (1 << 6)):
                 self.get_logger().warning(
                     f"{motor_idx.name} does not advertise IP mode")
             return True
@@ -1386,6 +1508,11 @@ class ArmHardwareNode(Node):
             (self.__health_poll_counter + 1) % HEALTH_POLL_CYCLES)
         if self.__health_poll_counter == 0:
             self.__open_can.request_health()
+            # Mode read-back catches a drive that silently left its
+            # configured mode, and feeds the Profile Position self-heal.
+            self.__open_can.request_modes()
+
+        self.__enforce_pp_modes()
 
         if self.__profile_diag_countdown > 0:
             self.__profile_diag_countdown -= 1

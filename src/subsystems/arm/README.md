@@ -198,7 +198,8 @@ to the backend that owns that motor:
 - **OpenCAN** (base, shoulder, elbow) through `open_can_handler.py`, which
   handles CiA 402 SDO frames, tick conversion, Interpolated Position (IP)
   configuration (`0x60C1` target stream and `0x60C2` interpolation period),
-  enable/speed frames, and position reads.
+  Profile Position (`0x607A`) for the temporary base exception, enable/speed
+  frames, and position reads.
 - **Standard CAN** (wrist bend, wrist twist, gripper, solenoid) directly in
   the node using `MOVE_WRIST`, `MOVE_CLAW`, and `MOVE_SOLENOID`.
 
@@ -225,26 +226,37 @@ Outputs:
 | `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | Faulted / not-operation-enabled OpenCAN joint indices; empty = healthy |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
 
-The three OpenCAN joints run IP mode at the 25 Hz arm control rate. On an
+The shoulder and elbow run IP mode at the 25 Hz arm control rate. The base
+drive is temporarily run in CiA 402 Profile Position (mode 1, `0x607A`
+targets, controlword `0x2F`) exactly as `feature/stable-arm-2` did, because it
+latches a fault when switched to IP mode. The exception is the single entry in
+`MOTOR_PP_JOINTS` (`helpers/arm_constants.py`); delete it to return the base
+to IP mode. On an
 enable edge the node does not write `0x1F` blind. It paces the sequence over
-control cycles: `0x0F` (operation enabled, interpolation disabled), then mode
-7 and the 40 ms `0x60C2` period, then it requests `0x6061`. Only when all
-three drives report mode 7 does it preload `0x60C1:01` with the measured pose
-and write `0x1F` (Enable Operation + Enable Interpolation). It then requests
+control cycles: `0x0F` (operation enabled, interpolation disabled), then each
+drive's configured mode (6 mode/limit objects for a Profile Position joint,
+mode 7 plus the 50 ms `0x60C2` period for an IP joint), then it requests
+`0x6061`. Only when every drive reports the mode it is configured for does it
+preload the measured pose and write the mode's enable controlword (`0x1F`
+Enable Operation + Enable Interpolation, or `0x2F` for Profile Position). It
+then requests
 `0x6041` and only arms the node when every drive reports Operation Enabled
-(bit 2). If a drive is still in Profile Position, controlword bit 4 there is a
+(bit 2). If a drive is still in the wrong mode, controlword bit 4 there is a
 new set-point and the zero target would move the arm, so any missing
 confirmation leaves the drives on `0x0F` and schedules another attempt after
 `ENABLE_RETRY_SEC` (0.5 s). The global master also republishes the enable level
 at 1 Hz, so a failed sequence recovers without a new operator edge. The node
 publishes `/ARM/STATE/HARDWARE_ARMED` only after the sequence succeeds, and the
 arm master includes that level in `/ARM/READY`.
-It then streams target positions through `0x60C1:01` every control cycle, even
+It then streams IP target positions through `0x60C1:01` every control cycle,
+even
 when the target is unchanged, so a drive's interpolation buffer never starves;
 the drive interpolates continuously between control ticks instead of snapping
 to each position step. If no target has been cached yet (immediately after the
 enable seed), the stream writes the fresh measured tick instead, keeping a
-zero-motion point in the buffer without reintroducing a stale target.
+zero-motion point in the buffer without reintroducing a stale target. Profile
+Position joints are not streamed: each new `0x607A` target is written as the
+target message arrives.
 
 The `0x6502` read-back is diagnostic and is requested once after enabling.
 `0x6061`, `0x60C2`, and `0x6041` gate the enable sequence, so the first `0x1F`
@@ -273,14 +285,23 @@ only, then re-reads the status; it is refused while the arm is enabled,
 torque is off, or E-stop is latched. The reset momentarily drops torque on the
 faulted drive, which is not holding anyway.
 
-The 200 ms hold heartbeat writes the measured pose to `0x60C1:01` first and
-never asserts a controlword for a joint whose `0x6064` sample is stale. A
+The 200 ms hold heartbeat writes the measured pose first and
+never asserts a controlword for a joint whose `0x6064` sample is stale. It
+uses `0x60C1:01` for IP joints and `0x607A` for Profile Position ones. A
 cached tick is only used while it is younger than `FEEDBACK_TIMEOUT_SEC`, so
 a drive power-cycle cannot make the node preload the pre-reset position.
 Controlword writes are per motor: one silent drive does not stop the other
 two from being held. The hold uses `0x0F` (operation enabled, interpolation
-disabled) until IP has been confirmed, then `0x1F`. Controlword `0` is written
+disabled) until IP has been confirmed, then `0x1F`; a Profile Position joint
+gets `0x2F` throughout. Controlword `0` is written
 only for explicit torque-off.
+
+The 0.4 s health poll also reads `0x6061`. While a Profile Position joint
+reports any other mode, the node re-applies mode 1 and its profile limits once
+a second. That runs even while the arm is disabled or a fault is latched: the
+enable sequence refuses to start while a drive is faulted, so without it a
+base that boots in IP mode could never be reconfigured and its fault could
+never be cleared.
 
 Torque is removed only on an explicit torque-off request (for example the
 resting action); E-stop, disable, and shutdown all keep the drives holding

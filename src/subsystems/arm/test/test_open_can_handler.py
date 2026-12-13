@@ -10,6 +10,7 @@ from helpers.arm_constants import (
     JOINT_MESSAGE_IDS,
     MOTOR_INTERPOLATION_TIME_EXPONENT,
     MOTOR_INTERPOLATION_TIME_VALUE,
+    MOTOR_PP_PROFILE_MODE,
     MOTOR_PROFILE_MODE,
 )
 from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
@@ -70,12 +71,12 @@ def _payload(message):
     return [message.signals[f"DATA{i}"].value for i in range(1, 5)]
 
 
-def test_send_angle_writes_target_position():
+def test_send_angle_writes_the_interpolated_target_for_an_ip_joint():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.send_angle(ArmJoint.BASE, 0.5)
+    handler.send_angle(ArmJoint.SHOULDER, 0.5)
 
-    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    params = ARM_MOTOR_PARAMS[ArmJoint.SHOULDER]
     ticks = int(0.5 * params.ticks_per_rad) + params.tick_offset
     assert len(node.published) == 1
     message = node.sent
@@ -86,6 +87,76 @@ def test_send_angle_writes_target_position():
     assert message.signals["EMPTY"].value == 1
     assert _payload(message) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_send_angle_writes_0x607a_for_a_profile_position_joint():
+    """The base drive follows 0x607A, exactly as feature/stable-arm-2 did."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.send_angle(ArmJoint.BASE, 0.5)
+
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = int(0.5 * params.ticks_per_rad) + params.tick_offset
+    assert len(node.published) == 1
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_4)
+    assert message.signals["OPCODE_LSB"].value == 0x7A
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 0
+    assert _payload(message) == [
+        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_mode_and_controlword_follow_the_joint_policy():
+    handler = OpenCanHandler(_Node())
+
+    assert handler.is_pp(ArmJoint.BASE)
+    assert not handler.is_pp(ArmJoint.SHOULDER)
+    assert not handler.is_pp(ArmJoint.ELBOW)
+    assert handler.expected_mode(ArmJoint.BASE) == MOTOR_PP_PROFILE_MODE
+    assert handler.expected_mode(ArmJoint.SHOULDER) == MOTOR_PROFILE_MODE
+    assert handler.enable_controlword(ArmJoint.BASE) == (
+        OPEN_CAN.PP_CONTROLWORD)
+    assert handler.enable_controlword(ArmJoint.SHOULDER) == (
+        OPEN_CAN.ENABLE_CONTROLWORD)
+
+
+def test_configure_pp_profile_writes_mode_and_drive_limits():
+    """Profile Position needs the ramp objects that IP mode does not use."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.configure_pp_profile(ArmJoint.BASE)
+
+    indices = [
+        (message.signals["OPCODE_MSB"].value,
+         message.signals["OPCODE_LSB"].value)
+        for message in node.published]
+    assert indices == [
+        (0x60, 0x60),  # 0x6060 modes of operation
+        (0x60, 0x81),  # 0x6081 profile velocity
+        (0x60, 0x83),  # 0x6083 profile acceleration
+        (0x60, 0x84),  # 0x6084 profile deceleration
+        (0x60, 0xC5),  # 0x60C5 max acceleration
+        (0x60, 0xC6),  # 0x60C6 max deceleration
+    ]
+    assert _payload(node.published[0]) == [MOTOR_PP_PROFILE_MODE, 0, 0, 0]
+    assert node.published[1].signals["DATA1"].value == (
+        ARM_MOTOR_PARAMS[ArmJoint.BASE].max_speed & 0xFF)
+
+
+def test_configure_profiles_uses_each_joints_mode():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.configure_profiles()
+
+    written = {
+        (message.signals["OPCODE_MSB"].value,
+         message.signals["OPCODE_LSB"].value)
+        for message in node.published}
+    assert (0x60, 0x60) in written
+    assert (0x60, 0xC2) in written
+    assert (0x60, 0x81) in written
 
 
 def test_hold_position_writes_the_measured_angle_as_target():
@@ -572,23 +643,30 @@ def test_configure_profiles_writes_mode_and_interpolation_for_each_motor():
     handler = OpenCanHandler(node)
     handler.configure_profiles()
 
-    # IP mode needs only the mode and the interpolation value/exponent;
-    # the profile/max acceleration objects are deliberately skipped.
+    # IP joints need only the mode and the interpolation value/exponent; the
+    # profile/max acceleration objects are deliberately skipped.  The Profile
+    # Position base instead gets its mode plus five drive-limit objects.
     frames = node.published
-    assert len(frames) == 3 * len(JOINT_MESSAGE_IDS)
+    assert len(frames) == 6 + 3 * (len(JOINT_MESSAGE_IDS) - 1)
 
+    # The base is first in JOINT_MESSAGE_IDS, so its block comes first.
     mode_frame = frames[0]
     assert mode_frame.signals["OPCODE_LSB"].value == 0x60
     assert mode_frame.signals["OPCODE_MSB"].value == 0x60
-    assert _payload(mode_frame) == [MOTOR_PROFILE_MODE, 0, 0, 0]
+    assert _payload(mode_frame) == [MOTOR_PP_PROFILE_MODE, 0, 0, 0]
 
-    value_frame = frames[1]
+    pp_mode_frame = frames[6]
+    assert pp_mode_frame.signals["OPCODE_LSB"].value == 0x60
+    assert pp_mode_frame.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(pp_mode_frame) == [MOTOR_PROFILE_MODE, 0, 0, 0]
+
+    value_frame = frames[7]
     assert value_frame.signals["OPCODE_LSB"].value == 0xC2
     assert value_frame.signals["EMPTY"].value == 1
     assert _payload(value_frame) == [
         MOTOR_INTERPOLATION_TIME_VALUE, 0, 0, 0]
 
-    exponent_frame = frames[2]
+    exponent_frame = frames[8]
     assert exponent_frame.signals["EMPTY"].value == 2
     assert _payload(exponent_frame) == [
         MOTOR_INTERPOLATION_TIME_EXPONENT & 0xFF, 0, 0, 0]

@@ -813,6 +813,17 @@ MOTOR_PROFILE_DECEL_RAD_S2 = 2.0
 MOTOR_MAX_ACCEL_RAD_S2 = MOTOR_PROFILE_ACCEL_RAD_S2
 MOTOR_MAX_DECEL_RAD_S2 = MOTOR_PROFILE_DECEL_RAD_S2
 
+# Temporary per-joint mode override.  The base drive latches a fault after it
+# is switched to Interpolated Position, so it runs CiA 402 Profile Position
+# (mode 1, controlword 0x2F) exactly as feature/stable-arm-2 did.  Every
+# other OpenCAN joint stays on IP mode.  Remove the entry here once the base
+# drive accepts IP mode.
+MOTOR_PP_JOINTS = (ArmJoint.BASE,)
+MOTOR_PP_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
+# Profile Position enable controlword: enable voltage + quick stop + enable
+# operation + new set-point + change set immediately.
+MOTOR_PP_CONTROLWORD = 0x2F
+
 
 def angle_limits(motor_idx: ArmJoint) -> tuple[float, float]:
     """Return the (lower, upper) joint angle limits [rad] for a motor.
