@@ -551,6 +551,11 @@ def test_enable_confirms_mode_preloads_hold_and_enables_each_drive():
     assert ("mode", ArmJoint.ELBOW, MOTOR_PROFILE_MODE) in dummy.calls
     assert ("pp_target_ticks", ArmJoint.BASE, 1000) in dummy.calls
     assert ("hold_ticks", ArmJoint.SHOULDER, 1001) in dummy.calls
+    # The Profile Position base must never be sent an IP-only write.
+    assert not any(
+        call[0] in ("interp", "hold_ticks")
+        and call[1] == ArmJoint.BASE
+        for call in dummy.calls)
     assert dummy.calls.count(("hold",)) >= 2
     hold_index = dummy.calls.index(("hold",))
     controlword_index = dummy.calls.index(

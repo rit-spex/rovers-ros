@@ -457,13 +457,19 @@ class OpenCanHandler:
             message_id, int(ticks), message_type, subindex=subindex)
 
     def hold_ticks(self, motor_idx: ArmJoint, ticks: int) -> None:
-        """Write the raw measured tick to 0x60C1:01.
+        """Write the raw measured tick as a hold target.
+
+        IP joints get 0x60C1:01; Profile Position joints get 0x607A, because
+        0x60C1 must never be written to a drive that is not in IP mode.
 
         Holds use the value read from 0x6064 directly, with no radian
         round-trip and no single-turn clamp, so an encoder that powers on
         outside +/-180 degrees or reports multi-turn ticks still holds at
         the exact position it reported.
         """
+        if self.is_pp(motor_idx):
+            self.set_target_position_ticks(motor_idx, ticks)
+            return
         self._send_position_ticks(
             motor_idx, ticks, OPEN_CAN.ID.SET_INTERPOLATED_POSITION,
             subindex=1)
@@ -530,9 +536,11 @@ class OpenCanHandler:
     def set_mode(self, motor_idx: ArmJoint, mode: int) -> None:
         """Write the modes-of-operation value in object 0x6060.
 
-        The arm uses mode 7 (Interpolated Position): the host streams
+        The IP joints use mode 7 (Interpolated Position): the host streams
         targets through the interpolated data record and the drive
-        interpolates between them over the 0x60C2 time period.
+        interpolates between them over the 0x60C2 time period.  The joints in
+        ``MOTOR_PP_JOINTS`` use mode 1 (Profile Position) and are never sent
+        mode 7.
         """
         message_id = self._get_message_id(motor_idx)
         if message_id is None:
@@ -548,6 +556,13 @@ class OpenCanHandler:
         Both subindices are written because the drive only updates the
         period once the value and exponent agree.
         """
+        if self.is_pp(motor_idx):
+            # 0x60C2 is an IP-only object.  A Profile Position drive must
+            # never be sent it, not even a no-op write.
+            self._node.get_logger().error(
+                f"Refusing interpolation period for {motor_idx.name}: it "
+                f"runs Profile Position")
+            return
         message_id = self._get_message_id(motor_idx)
         if message_id is None:
             return
@@ -617,8 +632,14 @@ class OpenCanHandler:
 
         Convenience helper; the hardware node's paced enable sequence calls
         :meth:`set_mode` and :meth:`set_interpolation_time` itself so each
-        SDO gets its own cycle.
+        SDO gets its own cycle.  A Profile Position joint is refused: it must
+        never be sent mode 7 or a 0x60C2 period.
         """
+        if self.is_pp(motor_idx):
+            self._node.get_logger().error(
+                f"Refusing IP configuration for {motor_idx.name}: it runs "
+                f"Profile Position")
+            return
         self.set_mode(motor_idx, MOTOR_PROFILE_MODE)
         self.set_interpolation_time(
             motor_idx,
@@ -826,16 +847,18 @@ class OpenCanHandler:
         """Request statusword and error code from every OpenCAN motor.
 
         This is the periodic fault poll.  A drive that trips a following
-        error or another fault stops following 0x60C1; the statusword is the
-        only place that is visible.
+        error or another fault stops following its target stream; the
+        statusword is the only place that is visible.
         """
         for motor_idx in JOINT_MESSAGE_IDS:
             self.request_status(motor_idx)
             self.request_error(motor_idx)
 
     def request_interpolation_time(self) -> None:
-        """Request both 0x60C2 subindices from every OpenCAN motor."""
+        """Request both 0x60C2 subindices from every IP motor."""
         for motor_idx in JOINT_MESSAGE_IDS:
+            if self.is_pp(motor_idx):
+                continue
             self.request_object(
                 motor_idx, _ObjectIndex.INTERPOLATION_TIME_PERIOD,
                 subindex=1)

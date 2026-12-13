@@ -117,13 +117,14 @@ class ArmHardwareNode(Node):
         # The hardware follows it and does not latch or time it out.
         self.__torque_enabled = True
         self.__current_poll_counter = 0
-        # False until the IP mode and measured-pose preload have been
-        # applied.  The hold refresh uses 0x0F (no interpolation) until then
-        # so it cannot latch a stale 0x60C1 target before the preload.
+        # False until every drive's configured mode and the measured-pose
+        # preload have been applied.  The hold refresh uses 0x0F (no
+        # interpolation) until then so it cannot latch a stale 0x60C1 target
+        # before the preload.
         self.__hold_ready = False
         self.__profile_diag_countdown = -1
-        # Linear IP enable state.  -1 = idle; 0..5 are the paced steps that
-        # confirm 0x6061 reports mode 7 before 0x1F is written.
+        # Linear mode-confirmation state.  -1 = idle; 0..9 are the paced
+        # steps that confirm 0x6061 before the enable controlword is written.
         self.__ip_enable_step = -1
         self.__ip_enable_wait = 0
         self.__fault_reset_step = -1
@@ -700,8 +701,9 @@ class ArmHardwareNode(Node):
                     self.__open_can.set_controlword_for(motor_idx, 0x0F)
             return
 
-        # Confirm mode 7 before 0x1F.  __maybe_start_enable also retries
-        # from the control timer, so a dropped SDO does not need a new edge.
+        # Confirm each drive's mode before its enable controlword.
+        # __maybe_start_enable also retries from the control timer, so a
+        # dropped SDO does not need a new edge.
         self.__maybe_start_enable()
 
     def __on_torque_enabled_received(self, msg: Bool):
@@ -754,7 +756,7 @@ class ArmHardwareNode(Node):
         # The enable sequence and the fault reset own the target and
         # controlword while they run; the 200 ms hold must not add writes or
         # overwrite their state.  The sequence seeds the measured pose itself
-        # before asserting 0x1F.
+        # before enabling.
         if self.__ip_enable_step >= 0:
             return
         if self.__fault_reset_step >= 0:
@@ -925,7 +927,7 @@ class ArmHardwareNode(Node):
             return
         if not self.__measured_open_can_ready():
             self.get_logger().debug(
-                "Waiting for OpenCAN feedback before enabling IP mode")
+                "Waiting for OpenCAN feedback before enabling")
             return
         self.__start_ip_enable()
 
@@ -948,25 +950,27 @@ class ArmHardwareNode(Node):
         self.__ip_enable_wait = 0
         self.__publish_armed_state()
         self.get_logger().info(
-            "Arm enable requested; confirming IP mode before enabling")
+            "Arm enable requested; confirming drive modes before enabling")
 
     def __advance_ip_enable(self):
         """Advance the paced mode-confirmation / enable sequence.
 
-        Runs from the control timer.  It never writes 0x1F until every drive
-        answers 0x6061 with mode 7, so a drive that is still in Profile
-        Position cannot read controlword bit 4 as a new set-point and move to
-        its zero target.  Every step returns explicitly; there is no
-        fall-through increment that can double-advance the state machine.
-        On failure it stays on 0x0F and schedules a retry.
+        Runs from the control timer.  It never writes an enable controlword
+        until every drive answers 0x6061 with the mode it is configured for,
+        so a drive that is still in the other mode cannot read controlword
+        bit 4 as a new set-point and move to its zero target.  Every step
+        returns explicitly; there is no fall-through increment that can
+        double-advance the state machine.  On failure it holds and schedules
+        a retry.
         """
         if self.__ip_enable_wait > 0:
             self.__ip_enable_wait -= 1
             return
 
         if self.__ip_enable_step == 0:
-            # Operation enabled, interpolation disabled.  The drives stay
-            # torqued and can buffer 0x60C1 records without acting on them.
+            # Operation enabled with bit 4 clear.  Every drive stays torqued
+            # and an IP drive can buffer 0x60C1 records without acting on
+            # them; a Profile Position drive does not take a new set-point.
             self.__open_can.set_controlword(0x0F)
             self.__ip_enable_step = 1
             self.__ip_enable_wait = IP_ENABLE_STEP_CYCLES
@@ -1025,7 +1029,7 @@ class ArmHardwareNode(Node):
                 return
             if not self.__measured_open_can_ready():
                 self.__ip_enable_failed(
-                    "IP mode confirmed but OpenCAN feedback was lost")
+                    "Drive modes confirmed but OpenCAN feedback was lost")
                 return
             # Confirm the interpolation period in its own cycle so the SDO
             # burst stays bounded.
@@ -1104,7 +1108,7 @@ class ArmHardwareNode(Node):
             self.__enable_retry_at = 0.0
             self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
             self.__publish_armed_state()
-            self.get_logger().info("Arm enabled in IP mode (0x1F)")
+            self.get_logger().info("Arm enabled (drive modes confirmed)")
             return
 
         # Unknown step (for example a corrupted state) is treated as a
@@ -1130,7 +1134,7 @@ class ArmHardwareNode(Node):
             if not self.__open_can.is_pp(motor_idx))
 
     def __ip_enable_failed(self, reason: str):
-        """Hold on 0x0F and schedule another enable attempt."""
+        """Hold safely and schedule another enable attempt."""
         self.__open_can.set_controlword(0x0F)
         self.__ip_enable_step = -1
         self.__ip_enable_wait = 0
@@ -1139,7 +1143,7 @@ class ArmHardwareNode(Node):
         self.__enable_retry_at = time.monotonic() + ENABLE_RETRY_SEC
         self.__publish_armed_state()
         self.get_logger().error(
-            f"{reason}; holding with 0x0F and retrying in "
+            f"{reason}; holding and retrying in "
             f"{ENABLE_RETRY_SEC:.1f} s")
 
     def __advance_fault_reset(self):
@@ -1430,7 +1434,7 @@ class ArmHardwareNode(Node):
                     self.get_logger().error(
                         f"{motor_idx.name} drive fault (statusword "
                         f"0x{status:04X}: {describe_statusword(status)}"
-                        f"{error_text}); 0x60C1 targets are ignored until "
+                        f"{error_text}); motion targets are ignored until "
                         f"it is reset")
                     self.__disable_after_fault()
                 else:
@@ -1464,8 +1468,9 @@ class ArmHardwareNode(Node):
             if faulted or not_ready or fault_changed or not_ready_changed:
                 self.__publish_fault_state()
             self.get_logger().debug(
-                f"{motor_idx.name} statusword 0x{status:04X} "
-                f"(IP active={bool(status & (1 << 12))})")
+                f"{motor_idx.name} statusword 0x{status:04X}"
+                + ("" if self.__open_can.is_pp(motor_idx)
+                   else f" (IP active={bool(status & (1 << 12))})"))
             return True
 
         error_code = self.__open_can.decode_error_code(can_message)

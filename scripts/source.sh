@@ -3,11 +3,15 @@
 #
 #   source scripts/source.sh              # environment only
 #   source scripts/source.sh --build      # environment, then colcon build
-#   source scripts/source.sh --arm        # environment, then rebuild the
-#                                         #   arm/hardware packages only
-#                                         #   (skips Gazebo and pointcloud)
+#   source scripts/source.sh --build --arm
+#                                         # build every package except the
+#                                         #   simulation-heavy ones (Gazebo,
+#                                         #   pointcloud); --arm only scopes
+#                                         #   a build and does nothing alone
 #   source scripts/source.sh --run        # environment, stop any previous
 #                                         #   stack, then launch main
+#   source scripts/source.sh --run --astn # ...and add the simulated
+#                                         #   wrist/gripper Teensy node
 #   source scripts/source.sh --build --run
 #
 # Works from any directory. Sources ROS 2, the colcon overlay, and the
@@ -33,20 +37,24 @@ _shell_kind="sh"
 
 # Optional actions. These are read from the arguments supplied to `source`:
 #   source scripts/source.sh --build
-#   source scripts/source.sh --arm
-#   source scripts/source.sh --run
+#   source scripts/source.sh --build --arm
+#   source scripts/source.sh --run --astn
 # Unknown arguments are ignored because a sourced file can inherit the
 # caller's positional parameters when no arguments are given.
 _source_build=0
 _source_run=0
 _source_arm=0
+_source_astn=0
 for _source_arg in "$@"; do
     case "$_source_arg" in
         --build) _source_build=1 ;;
-        # --arm is a scoped build: arm and hardware packages, no Gazebo or
-        # pointcloud. It implies --build so the flag is useful on its own.
-        --arm) _source_arm=1; _source_build=1 ;;
+        # --arm scopes a build: every package except the simulation-heavy
+        # ones. It is a modifier for --build and does nothing on its own.
+        --arm) _source_arm=1 ;;
         --run) _source_run=1 ;;
+        # --astn adds arm_simulated_teensy_node to the launched stack. It is
+        # only meaningful together with --run.
+        --astn) _source_astn=1 ;;
     esac
 done
 
@@ -583,6 +591,15 @@ echo ''
 # ---------------------------------------------------------------------------
 # Optional actions
 # ---------------------------------------------------------------------------
+# --arm and --astn only modify --build and --run respectively. Say so instead
+# of silently ignoring them, since a sourced script gives no help banner.
+if [ "$_source_arm" = "1" ] && [ "$_source_build" = "0" ]; then
+    echo "[i] --arm only scopes a build; add --build to rebuild the workspace."
+fi
+if [ "$_source_astn" = "1" ] && [ "$_source_run" = "0" ]; then
+    echo "[i] --astn only affects --run; nothing was started."
+fi
+
 if [ "$_source_build" = "1" ]; then
     _source_build_ok=0
     if [ "${_typesupport_missing:-0}" = "1" ]; then
@@ -680,11 +697,20 @@ if [ "$_source_run" = "1" ]; then
             fi
         fi
         if [ "$_source_can_launch" = "1" ]; then
-            echo "[+] Launching main..."
+            # The simulated wrist/gripper Teensy lives in its own demo
+            # launch profile so main_launch.xml keeps matching autoboot.
+            if [ "$_source_astn" = "1" ]; then
+                _source_launch_file="maker_faire_launch.xml"
+                echo "[+] Launching main with arm_simulated_teensy_node..."
+            else
+                _source_launch_file="main_launch.xml"
+                echo "[+] Launching main..."
+            fi
             # Run from the workspace root, matching autoboot.sh.  Several
             # helpers (notably can_comms' can0 reset) still use paths relative
             # to the workspace when invoked indirectly.
-            if ! (cd "$_ws_dir" && ros2 launch main main_launch.xml); then
+            if ! (cd "$_ws_dir" && \
+                    ros2 launch main "$_source_launch_file"); then
                 echo "[!] Manual stack exited with an error." >&2
             fi
             if [ "$_source_stopped_autoboot" = "1" ]; then
@@ -710,6 +736,7 @@ unset _venv_site _venv_plat _venv_lib
 unset _ss_nounset _ss_rc
 unset _prune_var _prune_value _prune_noglob _prune_old_ifs _prune_result
 unset _prune_entry
-unset _source_arg _source_build _source_run _source_arm _source_build_ok
-unset _source_stopped_autoboot _source_can_launch
+unset _source_arg _source_build _source_run _source_arm _source_astn
+unset _source_build_ok _source_stopped_autoboot _source_can_launch
+unset _source_launch_file
 unset -f _short _resolve_setup _prune_prefix_paths _safe_source 2>/dev/null || true

@@ -22,12 +22,15 @@ source scripts/source.sh
 # Source, then build the workspace with colcon
 source scripts/source.sh --build
 
-# Source, then rebuild the arm/hardware packages only
-# (skips Gazebo and pointcloud)
-source scripts/source.sh --arm
+# Source, then build every package except the simulation-heavy ones
+# (skips Gazebo and pointcloud; --arm is a --build modifier)
+source scripts/source.sh --build --arm
 
 # Source, then stop any previous stack and launch the real rover
 source scripts/source.sh --run
+
+# Same, plus the simulated wrist/gripper Teensy node
+source scripts/source.sh --run --astn
 
 # Both
 source scripts/source.sh --build --run
@@ -61,17 +64,21 @@ is bounded by `ROVER_READY_TIMEOUT_SEC` (default 90 s); on timeout it logs a
 warning and starts the basestation anyway so the failure remains visible.
 
 `source.sh --build` runs `colcon build --symlink-install` after sourcing and
-refreshes the overlay. `source.sh --arm` implies `--build` but skips the
+refreshes the overlay. `--arm` is a modifier for `--build`: it skips the
 simulation-heavy packages (`rover_simulation`, `gazebo_sim_control`, and
 `pointcloud_to_laserscan`), so an arm/hardware rebuild does not touch Gazebo or
-pointcloud. `source.sh --run` first stops `rovers-autoboot.service` if it is active and
+pointcloud. On its own `--arm` does nothing (it prints a reminder), so it can
+never trigger an implicit build. `source.sh --run` first stops
+`rovers-autoboot.service` if it is active and
 then runs `stop_stack.sh` to clear this workspace's previous rover/simulation
 processes (including Gazebo), so a stale stack cannot hold the status LED GPIO
 lines, CAN interface, or XBee radio. The service stop is requested
 non-blocking, then `stop_stack.sh` terminates the processes directly, so
 `--run` does not wait on systemd's default 90-second stop timeout. It then
 runs
-`ros2 launch main main_launch.xml`. If the build fails, `--run` is skipped.
+`ros2 launch main main_launch.xml`, or `main maker_faire_launch.xml` when
+`--astn` is also set, which adds `arm_simulated_teensy_node` (the stand-in for
+the wrist/gripper Teensy). If the build fails, `--run` is skipped.
 The autoboot unit is left enabled for the next boot; restart it with
 `sudo systemctl start rovers-autoboot.service`. Set
 `ROVER_ALLOW_DUPLICATE_LAUNCH=1` to skip both the stop and the cleanup.

@@ -231,7 +231,11 @@ drive is temporarily run in CiA 402 Profile Position (mode 1, `0x607A`
 targets, controlword `0x2F`) exactly as `feature/stable-arm-2` did, because it
 latches a fault when switched to IP mode. The exception is the single entry in
 `MOTOR_PP_JOINTS` (`helpers/arm_constants.py`); delete it to return the base
-to IP mode. On an
+to IP mode. The separation is enforced in the handler, not just the enable
+sequence: a Profile Position joint is never sent mode 7, an `0x60C2`
+interpolation period, or an `0x60C1` target, even by a hold. Its target is
+always `0x607A` and its controlword `0x2F`, and its statusword is never
+interpreted for the IP-active bit. On an
 enable edge the node does not write `0x1F` blind. It paces the sequence over
 control cycles: `0x0F` (operation enabled, interpolation disabled), then each
 drive's configured mode (6 mode/limit objects for a Profile Position joint,

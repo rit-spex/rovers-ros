@@ -218,7 +218,7 @@ def test_hold_ticks_writes_the_raw_measurement():
     """The raw-tick hold skips the radian round trip and single-turn clamp."""
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.hold_ticks(ArmJoint.BASE, 3000000)
+    handler.hold_ticks(ArmJoint.SHOULDER, 3000000)
 
     message = node.sent
     assert message.signals["OPCODE_LSB"].value == 0xC1
@@ -226,6 +226,41 @@ def test_hold_ticks_writes_the_raw_measurement():
     assert message.signals["EMPTY"].value == 1
     assert _payload(message) == [
         (3000000 >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_hold_ticks_routes_a_profile_position_joint_to_0x607a():
+    """A Profile Position drive must never be sent 0x60C1."""
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.hold_ticks(ArmJoint.BASE, 3000000)
+
+    message = node.sent
+    assert message.signals["OPCODE_LSB"].value == 0x7A
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 0
+    assert _payload(message) == [
+        (3000000 >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_apply_ip_mode_is_refused_for_a_profile_position_joint():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.apply_ip_mode(ArmJoint.BASE)
+
+    assert node.published == []
+    assert any(
+        "Refusing IP configuration" in text for text in node.logger.messages)
+
+
+def test_request_interpolation_time_skips_profile_position_joints():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.request_interpolation_time()
+
+    read_ids = {message.id for message in node.published}
+    assert JOINT_MESSAGE_IDS[ArmJoint.BASE] not in read_ids
+    assert JOINT_MESSAGE_IDS[ArmJoint.SHOULDER] in read_ids
+    assert JOINT_MESSAGE_IDS[ArmJoint.ELBOW] in read_ids
 
 
 def test_set_target_position_ticks_writes_the_raw_guard():
@@ -592,7 +627,7 @@ def test_decode_abort_reports_object_subindex_and_code():
 def test_set_interpolation_time_writes_both_subindices():
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.set_interpolation_time(ArmJoint.BASE, 4, -2)
+    handler.set_interpolation_time(ArmJoint.SHOULDER, 4, -2)
 
     value_frame, exponent_frame = node.published
 
@@ -605,6 +640,17 @@ def test_set_interpolation_time_writes_both_subindices():
 
     assert exponent_frame.signals["EMPTY"].value == 2
     assert _payload(exponent_frame) == [0xFE, 0, 0, 0]
+
+
+def test_set_interpolation_time_is_refused_for_a_profile_position_joint():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_interpolation_time(ArmJoint.BASE, 4, -2)
+
+    assert node.published == []
+    assert any(
+        "Refusing interpolation period" in text
+        for text in node.logger.messages)
 
 
 def test_decode_supported_modes_and_interpolation_time():
