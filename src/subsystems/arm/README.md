@@ -260,9 +260,10 @@ Safety behaviour:
 - Statusword and error code are polled every 10 cycles. A drive that trips
   its fault bit is logged and listed on `/ARM/STATE/DRIVE_FAULT`. This is
   observational only: it neither disarms the arm nor gates `/ARM/READY`.
-- After each enable edge the node reads back the actual mode (0x6061) and the
-  supported-mode bitmask (0x6502), so a drive that ignored Profile Position
-  is logged instead of silently missing its targets.
+- After each enable edge the node reads back the actual mode (0x6061), the
+  supported-mode bitmask (0x6502), and the motion profile type (0x6086), so a
+  drive that ignored the configuration is logged instead of silently missing
+  its targets.
 - `/ARM/HARDWARE/FAULT_RESET` runs the CiA 402 shutdown / reset-edge /
   shutdown handshake with paced settle, pulse, and confirm waits, retrying a
   few times. It is refused while the arm is enabled, torque is off, or the
@@ -270,6 +271,27 @@ Safety behaviour:
   The reset leaves the drives in Shutdown; the next level-triggered enable
   message re-arms them.
 - `destroy_node()` makes a best-effort attempt to disable the motors.
+
+### Profile Position tuning
+
+On each enable edge the node writes these CiA 402 Profile Position objects to
+every OpenCAN drive, before the enable controlword:
+
+| Object | Meaning | ROS parameter | Default |
+| --- | --- | --- | --- |
+| `0x6081` | Profile velocity limit | `profile_velocity_scale` | `1.0` (× rated speed) |
+| `0x6083` | Profile acceleration (active ramp) | `profile_accel_rad_s2` | `1.5` |
+| `0x6084` | Profile deceleration (active ramp) | `profile_decel_rad_s2` | `2.0` |
+| `0x60C5` | Max acceleration (hard ceiling) | `max_accel_rad_s2` | `1.5` |
+| `0x60C6` | Max deceleration (hard ceiling) | `max_decel_rad_s2` | `2.0` |
+| `0x6086` | Motion profile type: `0` trapezoid, `1` sin² S-curve | `motion_profile_type` | `0` |
+
+The parameters are re-read on every enable edge, so a bench tuning change is
+`ros2 param set` followed by a disable/enable cycle — no rebuild. A hard
+ceiling configured below its active ramp is raised to the ramp value with a
+warning. `0x6086` is written optimistically: a drive that does not implement
+it answers with an SDO abort, which is logged and otherwise harmless, and the
+reported value is logged after enabling.
 
 ## `arm_end_effector_node`
 

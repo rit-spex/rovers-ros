@@ -424,6 +424,9 @@ final defense-in-depth layer, not a policy owner.
 - MUST preload each OpenCAN drive's fresh measured position into 0x607A
   before asserting its enable controlword, and MUST NOT enable a drive
   without a fresh position sample.
+- MUST configure the Profile Position velocity, acceleration, deceleration,
+  hard ceilings, and motion profile type on every enable edge, keeping each
+  hard ceiling at or above its active ramp.
 - MUST hold an OpenCAN joint at its measured encoder tick rather than a
   rounded or clamped joint angle.
 - MUST reject non-finite targets.
