@@ -14,8 +14,9 @@ from helpers.arm_constants import (
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
+    MOTOR_CURRENT_TOPICS, PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
-    TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC,
+    TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC, TORQUE_TOPICS,
     hardware_angle_limits,
 )
 from constants.CAN_constants import (
@@ -50,12 +51,19 @@ FEEDBACK_REFRESH_CYCLES = 20
 # cannot let the arm sag under gravity.
 HOLD_REFRESH_SEC = 0.2
 
+# Torque (0x6077) is the co-bot control signal, so it is polled every control
+# cycle.  Motor current (0x6078) is diagnostic only and runs at a much lower
+# rate to keep the extra read traffic off the bus.
+CURRENT_POLL_CYCLES = 10
+
 
 class ArmHardwareNode(Node):
     """Bridge the arm ROS topics to the motor backends over CAN."""
 
     __open_can: OpenCanHandler
     __angle_publishers: dict[ArmJoint, Publisher]
+    __torque_publishers: dict[ArmJoint, Publisher]
+    __current_publishers: dict[ArmJoint, Publisher]
     __can_publishers: dict[CAN_MESSAGE_IDS, Publisher]
 
     # The arm MUST be enabled to move. This is a safety feature that
@@ -76,6 +84,7 @@ class ArmHardwareNode(Node):
         self.__torque_enabled = True
         self.__velocity_toggle = False
         self.__feedback_refresh_counter = 0
+        self.__current_poll_counter = 0
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
 
@@ -156,6 +165,26 @@ class ArmHardwareNode(Node):
                 topic=topic,
                 qos_profile=10,
             )
+
+        # Torque and motor-current feedback for the three OpenCAN joints.
+        # The co-bot and calibration paths consume these; without them the
+        # real hardware publishes no torque at all.
+        self.__torque_publishers = {
+            motor_idx: self.create_publisher(
+                msg_type=Float32,
+                topic=TORQUE_TOPICS[motor_idx],
+                qos_profile=10,
+            )
+            for motor_idx in PRIMARY_ARM_JOINTS
+        }
+        self.__current_publishers = {
+            motor_idx: self.create_publisher(
+                msg_type=Float32,
+                topic=MOTOR_CURRENT_TOPICS[motor_idx],
+                qos_profile=10,
+            )
+            for motor_idx in PRIMARY_ARM_JOINTS
+        }
 
         self.__torque_state_publisher = self.create_publisher(
             msg_type=Bool,
@@ -598,14 +627,25 @@ class ArmHardwareNode(Node):
         if self.__open_can.handles(motor_idx):
             angle = self.__open_can.decode_angle(motor_idx, can_message)
             if angle is None:
-                # Not a position response: try the velocity object (0x606C)
-                # from the diagnostic poll.  decode_velocity rejects frames
-                # whose object index does not match.
+                # Not a position response.  Each decoder rejects frames
+                # whose object index does not match, so this dispatches on
+                # the object the drive answered.  Torque is first because it
+                # is the co-bot control signal and arrives every cycle.
+                torque = self.__open_can.decode_torque(can_message)
+                if torque is not None:
+                    self.__torque_publishers[motor_idx].publish(
+                        Float32(data=float(torque)))
+                    return
                 velocity = self.__open_can.decode_velocity(
                     motor_idx, can_message)
                 if velocity is not None:
                     self.__velocity_publishers[motor_idx].publish(
                         Float32(data=velocity))
+                    return
+                current = self.__open_can.decode_current(can_message)
+                if current is not None:
+                    self.__current_publishers[motor_idx].publish(
+                        Float32(data=float(current)))
                 return
         else:
             angle = self.__decode_standard_angle(can_message)
@@ -629,11 +669,19 @@ class ArmHardwareNode(Node):
         """Ask the OpenCAN motors for their current positions.
 
         This runs even while the arm is disabled so measured angles stay
-        available to the controller.  Velocity is a slow diagnostic poll:
-        one of the shoulder/elbow velocity objects is requested on the same
-        cadence as the late-subscriber feedback refresh.
+        available to the controller.  Torque is the co-bot control signal and
+        is polled every cycle; motor current is diagnostic and is polled on a
+        slower counter.  Velocity stays a slow diagnostic poll: one of the
+        shoulder/elbow velocity objects is requested on the same cadence as
+        the late-subscriber feedback refresh.
         """
         self.__open_can.request_positions()
+        self.__open_can.request_torque()
+        self.__current_poll_counter = (
+            (self.__current_poll_counter + 1) % CURRENT_POLL_CYCLES)
+        if self.__current_poll_counter == 0:
+            self.__open_can.request_current()
+
         self.__feedback_refresh_counter = (
             (self.__feedback_refresh_counter + 1) % FEEDBACK_REFRESH_CYCLES)
         if self.__feedback_refresh_counter == 0:

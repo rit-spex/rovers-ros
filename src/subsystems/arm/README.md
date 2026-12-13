@@ -218,6 +218,8 @@ Outputs:
 | --- | --- | --- |
 | `/ARM/JOINT/CURRENT_*` | `std_msgs/Float32` | Measured joint angles [rad] |
 | `/ARM/JOINT/CURRENT_VELOCITY_*` | `std_msgs/Float32` | OpenCAN joint velocity feedback [rad/s] |
+| `/ARM/JOINT/TORQUE_*` | `std_msgs/Float32` | OpenCAN torque feedback, per-mille of rated torque |
+| `/ARM/JOINT/MOTOR_CURRENT_*` | `std_msgs/Float32` | OpenCAN motor current, per-mille of rated current |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied torque level; republished periodically for late subscribers |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
 
@@ -242,6 +244,9 @@ Safety behaviour:
   sag under gravity.
 - Measured angles keep flowing while the arm is disabled so a planner can
   initialize, and each joint is refreshed periodically for late subscribers.
+- Torque is polled every control cycle because the co-bot uses it as its
+  control signal. Motor current is a slower diagnostic poll (every 10
+  cycles), so the extra read traffic stays modest.
 - `destroy_node()` makes a best-effort attempt to disable the motors.
 
 ## `arm_end_effector_node`
