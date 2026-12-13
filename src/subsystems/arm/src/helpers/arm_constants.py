@@ -793,6 +793,10 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
 MOTOR_PROFILE_ACCEL_RAD_S2 = 1.5
 MOTOR_PROFILE_DECEL_RAD_S2 = 2.0
+# 0x6086 motion profile type: 0 = trapezoidal/linear ramp, 1 = sin^2
+# S-curve where the drive firmware supports it.  Overridden at launch by the
+# `motion_profile_type` parameter.
+MOTOR_MOTION_PROFILE_TYPE = 0
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
 MOTOR_MAX_ACCEL_RAD_S2 = MOTOR_PROFILE_ACCEL_RAD_S2
 MOTOR_MAX_DECEL_RAD_S2 = MOTOR_PROFILE_DECEL_RAD_S2

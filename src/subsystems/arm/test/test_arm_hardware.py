@@ -11,7 +11,10 @@ from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
 from constants.can_encoding import TeensyCommunication
 from constants.can_frames import build_can_frame
 from helpers.arm_constants import (
-    ArmJoint, JOINT_MESSAGE_IDS, PRIMARY_ARM_JOINTS)
+    ArmJoint, JOINT_MESSAGE_IDS, MOTOR_MAX_ACCEL_RAD_S2,
+    MOTOR_MAX_DECEL_RAD_S2, MOTOR_MOTION_PROFILE_TYPE,
+    MOTOR_PROFILE_ACCEL_RAD_S2, MOTOR_PROFILE_DECEL_RAD_S2,
+    PRIMARY_ARM_JOINTS)
 
 
 class _Logger:
@@ -39,6 +42,11 @@ class _Publisher:
         self.values.append(msg.data)
 
 
+class _Param:
+    def __init__(self, value):
+        self.value = value
+
+
 class _Dummy:
     """Minimal stand-in exposing the attributes the latch paths touch."""
 
@@ -60,6 +68,15 @@ class _Dummy:
             float("nan")] * len(ArmJoint)
         self._ArmHardwareNode__motors_actual_angles = [
             float("nan")] * len(ArmJoint)
+        self.configure_calls = []
+        self.params = {
+            "profile_accel_rad_s2": MOTOR_PROFILE_ACCEL_RAD_S2,
+            "profile_decel_rad_s2": MOTOR_PROFILE_DECEL_RAD_S2,
+            "max_accel_rad_s2": MOTOR_MAX_ACCEL_RAD_S2,
+            "max_decel_rad_s2": MOTOR_MAX_DECEL_RAD_S2,
+            "motion_profile_type": MOTOR_MOTION_PROFILE_TYPE,
+            "profile_velocity_scale": 1.0,
+        }
         self.published = []
 
     # The node calls these through their name-mangled attributes.
@@ -81,6 +98,12 @@ class _Dummy:
     def _ArmHardwareNode__publish_torque_state(self):
         self._ArmHardwareNode__torque_state_publisher.publish(
             Bool(data=self._ArmHardwareNode__torque_enabled))
+
+    def configure_profiles(self, **kwargs):
+        self.configure_calls.append(kwargs)
+
+    def get_parameter(self, name):
+        return _Param(self.params[name])
 
     def set_enabled(self, enabled):
         self.open_can_calls.append(enabled)
@@ -553,6 +576,43 @@ def test_supported_drive_modes_are_logged():
         "supported drive modes" in text for text in dummy.logger.messages)
 
 
+def test_motion_profile_type_read_back_is_logged():
+    dummy = _telemetry_dummy()
+    message = _reply(OPEN_CAN.MESSAGE_TYPE.READ_2, 0x6086, 1, 2)
+
+    _deliver(dummy, message)
+
+    assert any(
+        "motion profile type 1" in text for text in dummy.logger.messages)
+
+
+# ---------------------------------------------------------------------------
+# Profile tuning parameters
+# ---------------------------------------------------------------------------
+
+def test_configure_profiles_reads_the_tuning_parameters():
+    dummy = _Dummy()
+    dummy.params.update({
+        "profile_accel_rad_s2": 0.75,
+        "profile_decel_rad_s2": 1.0,
+        "max_accel_rad_s2": 0.9,
+        "max_decel_rad_s2": 1.2,
+        "motion_profile_type": 1,
+        "profile_velocity_scale": 0.5,
+    })
+
+    ArmHardwareNode._ArmHardwareNode__configure_profiles(dummy)
+
+    assert dummy.configure_calls == [{
+        "profile_accel": 0.75,
+        "profile_decel": 1.0,
+        "max_accel": 0.9,
+        "max_decel": 1.2,
+        "profile_type": 1,
+        "velocity_scale": 0.5,
+    }]
+
+
 # ---------------------------------------------------------------------------
 # Measured-tick hold and enable preload
 # ---------------------------------------------------------------------------
@@ -658,6 +718,8 @@ def _enable_dummy():
     """Build a dummy that can run the real enable edge."""
     dummy = _fresh_dummy_with_ticks(ticks=777)
     dummy._ArmHardwareNode__open_can = OpenCanHandler(dummy)
+    dummy._ArmHardwareNode__configure_profiles = (
+        lambda: ArmHardwareNode._ArmHardwareNode__configure_profiles(dummy))
     dummy.arm_enabled = False
     dummy.request_position = lambda: None
     return dummy

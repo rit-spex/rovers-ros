@@ -17,7 +17,11 @@ from helpers.arm_constants import (
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FEEDBACK_TIMEOUT_SEC, FIRE_SOLENOID_TOPIC,
-    JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS, MOTOR_PROFILE_MODE,
+    JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS,
+    MOTOR_MAX_ACCEL_RAD_S2, MOTOR_MAX_DECEL_RAD_S2,
+    MOTOR_MOTION_PROFILE_TYPE,
+    MOTOR_PROFILE_ACCEL_RAD_S2, MOTOR_PROFILE_DECEL_RAD_S2,
+    MOTOR_PROFILE_MODE,
     PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC, TORQUE_TOPICS,
@@ -100,6 +104,21 @@ class ArmHardwareNode(Node):
     def __init__(self):
         """Set up arm state, topic wiring, and the position request timer."""
         super().__init__("arm_hardware")
+
+        # Profile Position tuning.  Read again on every enable edge, so the
+        # bench can `ros2 param set` a value, disable, and re-enable without
+        # a rebuild.
+        self.declare_parameter(
+            "profile_accel_rad_s2", float(MOTOR_PROFILE_ACCEL_RAD_S2))
+        self.declare_parameter(
+            "profile_decel_rad_s2", float(MOTOR_PROFILE_DECEL_RAD_S2))
+        self.declare_parameter(
+            "max_accel_rad_s2", float(MOTOR_MAX_ACCEL_RAD_S2))
+        self.declare_parameter(
+            "max_decel_rad_s2", float(MOTOR_MAX_DECEL_RAD_S2))
+        self.declare_parameter(
+            "motion_profile_type", int(MOTOR_MOTION_PROFILE_TYPE))
+        self.declare_parameter("profile_velocity_scale", 1.0)
 
         self.arm_enabled = False
         self.__estop = False
@@ -606,10 +625,11 @@ class ArmHardwareNode(Node):
             # command: while disabled the measured angles can be stale, and
             # the controller must not start from old feedback.
             self.request_position()
-            # Write mode and acceleration limits once per enable edge, before
-            # the controlword goes out.  The drive's internal trajectory
-            # generator then clamps the velocity ramp between target updates.
-            self.__open_can.configure_profiles()
+            # Write mode, velocity, ramp, and profile-type objects once per
+            # enable edge, before the controlword goes out.  The drive's
+            # internal trajectory generator then clamps the velocity ramp
+            # between target updates.
+            self.__configure_profiles()
             # Read the mode back a few cycles after the enable write so a
             # drive that ignored mode 1 shows up in the log.
             self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
@@ -740,6 +760,27 @@ class ArmHardwareNode(Node):
                 if self.__send_standard_angle(motor_idx, float(measured)):
                     self.__motors_target_angles[motor_idx] = float(measured)
 
+    def __configure_profiles(self):
+        """Apply the Profile Position tuning parameters to every drive.
+
+        The values are re-read here so a bench tuning change takes effect on
+        the next enable edge without a rebuild.
+        """
+        self.__open_can.configure_profiles(
+            profile_accel=float(
+                self.get_parameter("profile_accel_rad_s2").value),
+            profile_decel=float(
+                self.get_parameter("profile_decel_rad_s2").value),
+            max_accel=float(
+                self.get_parameter("max_accel_rad_s2").value),
+            max_decel=float(
+                self.get_parameter("max_decel_rad_s2").value),
+            profile_type=int(
+                self.get_parameter("motion_profile_type").value),
+            velocity_scale=float(
+                self.get_parameter("profile_velocity_scale").value),
+        )
+
     def __publish_torque_state(self):
         """Report the torque level for diagnostics."""
         self.__torque_state_publisher.publish(
@@ -825,6 +866,13 @@ class ArmHardwareNode(Node):
                 f"{motor_idx.name} supported drive modes: "
                 f"0x{supported:02X} "
                 f"({self.__open_can.describe_supported_modes(supported)})")
+            return True
+
+        profile_type = self.__open_can.decode_motion_profile_type(
+            can_message)
+        if profile_type is not None:
+            self.get_logger().info(
+                f"{motor_idx.name} motion profile type {profile_type}")
             return True
         return False
 

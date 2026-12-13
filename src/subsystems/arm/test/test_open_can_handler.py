@@ -8,8 +8,8 @@ from helpers.arm_constants import (
     ArmJoint,
     ARM_MOTOR_PARAMS,
     JOINT_MESSAGE_IDS,
+    MOTOR_MOTION_PROFILE_TYPE,
     MOTOR_PROFILE_ACCEL_RAD_S2,
-    MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
 )
 from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
@@ -170,18 +170,18 @@ def test_set_controlword_for_writes_the_raw_value():
     assert _payload(message) == [0x86, 0x00, 0x00, 0x00]
 
 
-def test_request_profile_diagnostics_asks_for_mode_and_modes_bitmask():
+def test_request_profile_diagnostics_asks_for_mode_bitmask_and_type():
     node = _Node()
     handler = OpenCanHandler(node)
     handler.request_profile_diagnostics()
 
-    assert len(node.published) == 2 * len(JOINT_MESSAGE_IDS)
+    assert len(node.published) == 3 * len(JOINT_MESSAGE_IDS)
     indices = {
         message.signals["OPCODE_LSB"].value
         | (message.signals["OPCODE_MSB"].value << 8)
         for message in node.published
     }
-    assert indices == {0x6061, 0x6502}
+    assert indices == {0x6061, 0x6502, 0x6086}
 
 
 def test_decode_supported_modes_reads_the_bitmask():
@@ -426,31 +426,96 @@ def test_set_max_acceleration_writes_ticks_to_0x60C5():
     assert message.signals["OPCODE_MSB"].value == 0x60
 
 
-def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
+def test_configure_profiles_writes_mode_velocity_ramps_and_type():
     node = _Node()
     handler = OpenCanHandler(node)
     handler.configure_profiles()
 
-    # Mode, profile accel, profile decel, max accel, max decel per motor.
+    # Mode, profile velocity, profile accel, profile decel, max accel,
+    # max decel, motion profile type per motor.
     frames = node.published
-    assert len(frames) == 5 * len(JOINT_MESSAGE_IDS)
+    assert len(frames) == 7 * len(JOINT_MESSAGE_IDS)
+
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    indices = [
+        (frame.signals["OPCODE_LSB"].value
+         | (frame.signals["OPCODE_MSB"].value << 8))
+        for frame in frames
+        if frame.id == JOINT_MESSAGE_IDS[ArmJoint.BASE]]
+    assert indices == [
+        0x6060, 0x6081, 0x6083, 0x6084, 0x60C5, 0x60C6, 0x6086]
 
     mode_frame = frames[0]
-    assert mode_frame.signals["OPCODE_LSB"].value == 0x60
-    assert mode_frame.signals["OPCODE_MSB"].value == 0x60
     assert _payload(mode_frame) == [MOTOR_PROFILE_MODE, 0, 0, 0]
 
-    # The accel payload is converted through the motor's tick calibration
-    # and must be positive even when ticks_per_rad is negative.
-    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
-    accel_frame = frames[1]
-    assert accel_frame.signals["OPCODE_LSB"].value == 0x83
+    # The accel payload converts through the motor's tick calibration and
+    # must be positive even when ticks_per_rad is negative.
+    accel = frames[2]
     ticks = int(MOTOR_PROFILE_ACCEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(accel_frame) == [
+    assert _payload(accel) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
 
-    decel_frame = frames[2]
-    assert decel_frame.signals["OPCODE_LSB"].value == 0x84
-    ticks = int(MOTOR_PROFILE_DECEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(decel_frame) == [
-        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+    type_frame = frames[6]
+    assert _payload(type_frame) == [MOTOR_MOTION_PROFILE_TYPE, 0, 0, 0]
+
+
+def test_configure_profiles_honours_the_tuning_overrides():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.configure_profiles(
+        profile_accel=0.75,
+        profile_decel=1.0,
+        max_accel=0.9,
+        max_decel=1.2,
+        profile_type=1,
+        velocity_scale=0.5,
+    )
+
+    frames = [
+        frame for frame in node.published
+        if frame.id == JOINT_MESSAGE_IDS[ArmJoint.BASE]]
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = abs(params.ticks_per_rad)
+    velocity = int(round(params.max_speed * 0.5))
+    assert _payload(frames[1]) == [
+        (velocity >> (8 * byte)) & 0xFF for byte in range(4)]
+    assert _payload(frames[2]) == [
+        (int(0.75 * ticks) >> (8 * byte)) & 0xFF for byte in range(4)]
+    assert _payload(frames[3]) == [
+        (int(1.0 * ticks) >> (8 * byte)) & 0xFF for byte in range(4)]
+    assert _payload(frames[6]) == [1, 0, 0, 0]
+
+
+def test_configure_profiles_raises_a_ceiling_below_the_ramp():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.configure_profiles(profile_accel=1.0, max_accel=0.5)
+
+    frames = [
+        frame for frame in node.published
+        if frame.id == JOINT_MESSAGE_IDS[ArmJoint.BASE]]
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
+    ticks = abs(params.ticks_per_rad)
+    assert _payload(frames[4]) == [
+        (int(1.0 * ticks) >> (8 * byte)) & 0xFF for byte in range(4)]
+    assert any(
+        "below the profile" in text for text in node.logger.messages)
+
+
+def test_set_motion_profile_type_writes_0x6086():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_motion_profile_type(ArmJoint.BASE, 1)
+
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x86
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message) == [1, 0, 0, 0]
+
+
+def test_decode_motion_profile_type():
+    handler = OpenCanHandler(_Node())
+    message = _reply(OPEN_CAN.MESSAGE_TYPE.READ_2, 0x6086, 1, 2)
+    assert handler.decode_motion_profile_type(message) == 1

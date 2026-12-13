@@ -34,6 +34,7 @@ from helpers.arm_constants import (
     MOTOR_FOR_MESSAGE,
     MOTOR_MAX_ACCEL_RAD_S2,
     MOTOR_MAX_DECEL_RAD_S2,
+    MOTOR_MOTION_PROFILE_TYPE,
     MOTOR_PROFILE_ACCEL_RAD_S2,
     MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
@@ -67,6 +68,7 @@ class _ObjectIndex(IntEnum):
     PROFILE_DECELERATION = 0x6084
     MAX_ACCELERATION = 0x60C5
     MAX_DECELERATION = 0x60C6
+    MOTION_PROFILE_TYPE = 0x6086
     SUPPORTED_DRIVE_MODES = 0x6502
 
     @property
@@ -103,6 +105,7 @@ class OPEN_CAN:
         SET_MAX_ACCEL = 15     # max acceleration (0x60C5)
         SET_MAX_DECEL = 16     # max deceleration (0x60C6)
         SET_CONTROLWORD = 17   # raw controlword write (0x6040)
+        SET_PROFILE_TYPE = 18  # motion profile type (0x6086)
 
     # CANopen SDO command specifier: byte 0 of the frame.
     #
@@ -198,6 +201,7 @@ class OPEN_CAN:
         ID.SET_MAX_ACCEL: OBJECT.MAX_ACCELERATION,
         ID.SET_MAX_DECEL: OBJECT.MAX_DECELERATION,
         ID.SET_CONTROLWORD: OBJECT.CONTROLWORD,
+        ID.SET_PROFILE_TYPE: OBJECT.MOTION_PROFILE_TYPE,
     }
 
     # SDO command specifier for each high-level operation.
@@ -220,6 +224,7 @@ class OPEN_CAN:
         ID.SET_MAX_ACCEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_DECEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_CONTROLWORD: MESSAGE_TYPE.WRITE_2,
+        ID.SET_PROFILE_TYPE: MESSAGE_TYPE.WRITE_2,
     }
 
     # Number of payload bytes written for each write operation.
@@ -234,6 +239,7 @@ class OPEN_CAN:
         ID.SET_MAX_ACCEL: 4,
         ID.SET_MAX_DECEL: 4,
         ID.SET_CONTROLWORD: 2,
+        ID.SET_PROFILE_TYPE: 2,
     }
 
     READ_COMMANDS = frozenset({
@@ -519,35 +525,83 @@ class OpenCanHandler:
         self._send_command(
             message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_MAX_DECEL)
 
-    def configure_profiles(self) -> None:
-        """Write mode and acceleration limits to every OpenCAN motor.
+    def configure_profiles(
+        self,
+        profile_accel=None,
+        profile_decel=None,
+        max_accel=None,
+        max_decel=None,
+        profile_type=None,
+        velocity_scale=1.0,
+    ) -> None:
+        """Write mode, velocity, ramp, and profile-type objects to every motor.
 
-        Sent once per enable edge, before the controlword.  The values live
-        in drive RAM and are re-applied on every enable, so no non-volatile
-        save is required.  With these limits in place the drive's trajectory
-        generator clamps the velocity ramp between successive 0x607A target
-        writes, so the host never needs its own acceleration profile.
+        Values are joint-space [rad/s^2] and convert to encoder pulses/s^2
+        with each motor's tick calibration.  ``None`` keeps the module
+        default, so the node can override any of them from ROS parameters
+        without changing the handler.
+
+        The hard ceilings (0x60C5 / 0x60C6) are raised to at least the
+        active ramp (0x6083 / 0x6084); otherwise a ceiling below the ramp
+        would silently clip it.
+
+        ``profile_type`` is the 0x6086 motion profile type: 0 is the
+        trapezoidal/linear ramp, 1 is the sin^2 S-curve on firmware that
+        supports it.  Drives that do not implement 0x6086 answer with an
+        SDO abort, which is logged and otherwise harmless.
         """
+        profile_accel = (
+            MOTOR_PROFILE_ACCEL_RAD_S2
+            if profile_accel is None else float(profile_accel))
+        profile_decel = (
+            MOTOR_PROFILE_DECEL_RAD_S2
+            if profile_decel is None else float(profile_decel))
+        max_accel = (
+            MOTOR_MAX_ACCEL_RAD_S2 if max_accel is None else float(max_accel))
+        max_decel = (
+            MOTOR_MAX_DECEL_RAD_S2 if max_decel is None else float(max_decel))
+        profile_type = (
+            MOTOR_MOTION_PROFILE_TYPE
+            if profile_type is None else int(profile_type))
+
+        if max_accel < profile_accel:
+            self._node.get_logger().warning(
+                f"max acceleration {max_accel:.3f} is below the profile "
+                f"ramp {profile_accel:.3f}; using the ramp value")
+            max_accel = profile_accel
+        if max_decel < profile_decel:
+            self._node.get_logger().warning(
+                f"max deceleration {max_decel:.3f} is below the profile "
+                f"ramp {profile_decel:.3f}; using the ramp value")
+            max_decel = profile_decel
+
         for motor_idx in JOINT_MESSAGE_IDS:
-            ticks = abs(ARM_MOTOR_PARAMS[motor_idx].ticks_per_rad)
+            params = ARM_MOTOR_PARAMS[motor_idx]
+            ticks = abs(params.ticks_per_rad)
+            velocity = int(round(params.max_speed * float(velocity_scale)))
             self.set_mode(motor_idx, MOTOR_PROFILE_MODE)
+            self.set_profile_velocity(
+                motor_idx, max(1, velocity))
             self.set_profile_acceleration(
-                motor_idx, int(MOTOR_PROFILE_ACCEL_RAD_S2 * ticks))
+                motor_idx, int(profile_accel * ticks))
             self.set_profile_deceleration(
-                motor_idx, int(MOTOR_PROFILE_DECEL_RAD_S2 * ticks))
+                motor_idx, int(profile_decel * ticks))
             self.set_max_acceleration(
-                motor_idx, int(MOTOR_MAX_ACCEL_RAD_S2 * ticks))
+                motor_idx, int(max_accel * ticks))
             self.set_max_deceleration(
-                motor_idx, int(MOTOR_MAX_DECEL_RAD_S2 * ticks))
+                motor_idx, int(max_decel * ticks))
+            self.set_motion_profile_type(motor_idx, profile_type)
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.
 
-        Enabling writes the CiA 402 controlword (0x6040) and then each
-        motor's profile-velocity limit (0x6081).  Disabling writes a zero
-        controlword.  The hardware node re-sends the enable level while it
-        is holding an E-stop or disable pose, so a frame dropped during the
-        stop cannot leave a motor latched off or let the arm sag.
+        Enabling writes the CiA 402 controlword (0x6040).  Disabling writes a
+        zero controlword.  The hardware node re-sends the enable level while
+        it is holding an E-stop or disable pose, so a frame dropped during
+        the stop cannot leave a motor latched off or let the arm sag.
+
+        The velocity and ramp objects are written by :meth:`configure_profiles`
+        on the enable edge; they persist in drive RAM across a re-send.
 
         This does not run the full CiA 402 shutdown/switch-on sequence; a
         drive that is faulted must be fault-reset separately.
@@ -556,15 +610,20 @@ class OpenCanHandler:
         for message_id in JOINT_MESSAGE_IDS.values():
             self._send_command(message_id, value, OPEN_CAN.ID.ENABLE)
 
-        if not enabled:
-            return
+    def set_motion_profile_type(
+            self, motor_idx: ArmJoint, profile_type: int) -> None:
+        """Write the 0x6086 motion profile type.
 
-        # The Teensy transport queues outgoing frames.  If it ever writes
-        # directly to a single TX mailbox, these enable and profile-velocity
-        # writes would need SDO write-ack spacing.
-        for motor_idx in JOINT_MESSAGE_IDS:
-            self.set_profile_velocity(
-                motor_idx, ARM_MOTOR_PARAMS[motor_idx].max_speed)
+        0 is the standard trapezoidal/linear acceleration; 1 is the sin^2
+        S-curve on firmware that supports it.  A drive that does not
+        implement the object answers with an SDO abort, which is logged and
+        otherwise harmless.
+        """
+        message_id = self._get_message_id(motor_idx)
+        if message_id is None:
+            return
+        self._send_command(
+            message_id, int(profile_type), OPEN_CAN.ID.SET_PROFILE_TYPE)
 
     def set_controlword_for(self, motor_idx: ArmJoint, value: int) -> None:
         """Write a raw CiA 402 controlword to one OpenCAN motor.
@@ -710,6 +769,8 @@ class OpenCanHandler:
             self.request_modes(motor_idx)
             self.request_object(
                 motor_idx, _ObjectIndex.SUPPORTED_DRIVE_MODES)
+            self.request_object(
+                motor_idx, _ObjectIndex.MOTION_PROFILE_TYPE)
 
     def request_object(
         self, motor_idx: ArmJoint, object_index: int, subindex: int = 0
@@ -836,6 +897,11 @@ class OpenCanHandler:
     def decode_modes(self, can_message: Message) -> int | None:
         """Return the modes-of-operation display (0x6061)."""
         return self.decode(OPEN_CAN.ID.READ_MODES, can_message)
+
+    def decode_motion_profile_type(self, can_message: Message) -> int | None:
+        """Return the motion profile type (0x6086)."""
+        return self.decode_raw(
+            can_message, _ObjectIndex.MOTION_PROFILE_TYPE)
 
     def decode_supported_modes(self, can_message: Message) -> int | None:
         """Return the supported drive modes bitmask (0x6502)."""
