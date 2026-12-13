@@ -156,6 +156,20 @@ def test_request_health_asks_for_status_and_error_everywhere():
     assert indices == {0x6041, 0x603F}
 
 
+def test_set_controlword_for_writes_the_raw_value():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_controlword_for(ArmJoint.BASE, 0x0086)
+
+    message = node.sent
+    assert message.id == JOINT_MESSAGE_IDS[ArmJoint.BASE]
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x40
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message) == [0x86, 0x00, 0x00, 0x00]
+
+
 def test_request_object_can_read_a_vendor_subindex():
     node = _Node()
     handler = OpenCanHandler(node)

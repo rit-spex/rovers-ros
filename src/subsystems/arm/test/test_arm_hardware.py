@@ -50,6 +50,7 @@ class _Dummy:
         self._ArmHardwareNode__torque_enabled = True
         self._ArmHardwareNode__torque_state_publisher = _Publisher()
         self._ArmHardwareNode__open_can = self
+        self._ArmHardwareNode__fault_reset_step = -1
         self._ArmHardwareNode__motors_target_angles = [
             float("nan")] * len(ArmJoint)
         self._ArmHardwareNode__motors_actual_angles = [
@@ -348,6 +349,8 @@ def _telemetry_dummy():
         motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__drive_faulted = {
         motor_idx: False for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__motors_statusword = {
+        motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__motors_error_code = {
         motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__fault_publisher = _Publisher()
@@ -518,3 +521,138 @@ def test_request_polls_torque_every_cycle_and_current_slower():
     assert calls.count("torque") == CURRENT_POLL_CYCLES
     assert calls.count("current") == 1
     assert calls.count("health") == 1
+
+
+# ---------------------------------------------------------------------------
+# Explicit CiA 402 fault reset
+# ---------------------------------------------------------------------------
+
+def _reset_dummy():
+    """Build a dummy with the fault-reset state and a real handler."""
+    dummy = _telemetry_dummy()
+    dummy._ArmHardwareNode__motors_statusword = {
+        motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__fault_reset_step = -1
+    dummy._ArmHardwareNode__fault_reset_wait = 0
+    dummy._ArmHardwareNode__fault_reset_latched = False
+    dummy._ArmHardwareNode__fault_reset_joints = []
+    dummy._ArmHardwareNode__fault_reset_attempts = 0
+    dummy._ArmHardwareNode__fault_reset_cycles = (
+        lambda seconds:
+        ArmHardwareNode._ArmHardwareNode__fault_reset_cycles(seconds))
+    dummy._ArmHardwareNode__fault_reset_joint_list = (
+        lambda joints:
+        ArmHardwareNode._ArmHardwareNode__fault_reset_joint_list(
+            dummy, joints))
+    return dummy
+
+
+def _start_reset(dummy):
+    ArmHardwareNode._ArmHardwareNode__fault_reset_callback(
+        dummy, Bool(data=True))
+
+
+def _run_reset(dummy, clear_fault=False):
+    """Advance the reset sequence, optionally clearing the fault at step 2."""
+    for _ in range(100):
+        if clear_fault and dummy._ArmHardwareNode__fault_reset_step == 2:
+            for motor_idx in dummy._ArmHardwareNode__fault_reset_joints:
+                dummy._ArmHardwareNode__drive_faulted[motor_idx] = False
+        dummy._ArmHardwareNode__fault_reset_wait = 0
+        ArmHardwareNode._ArmHardwareNode__advance_fault_reset(dummy)
+        if dummy._ArmHardwareNode__fault_reset_step < 0:
+            return
+
+
+def _controlwords(dummy):
+    """Return the raw controlword values written to object 0x6040."""
+    values = []
+    for frame in dummy.published:
+        index = (
+            frame.signals["OPCODE_LSB"].value
+            | (frame.signals["OPCODE_MSB"].value << 8))
+        if index != 0x6040:
+            continue
+        values.append(
+            frame.signals["DATA1"].value
+            | (frame.signals["DATA2"].value << 8))
+    return values
+
+
+def test_fault_reset_writes_the_cia402_handshake():
+    dummy = _reset_dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+
+    _start_reset(dummy)
+    assert dummy._ArmHardwareNode__fault_reset_step == 0
+
+    _run_reset(dummy, clear_fault=True)
+
+    assert _controlwords(dummy) == [0x0006, 0x0086, 0x0006]
+    assert dummy._ArmHardwareNode__fault_reset_step == -1
+    assert any(
+        "faults cleared" in message for message in dummy.logger.messages)
+
+
+def test_fault_reset_requires_a_disabled_arm_and_latched_fault():
+    dummy = _reset_dummy()
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+
+    dummy.arm_enabled = True
+    _start_reset(dummy)
+    assert dummy._ArmHardwareNode__fault_reset_step == -1
+
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__fault_reset_latched = False
+    dummy._ArmHardwareNode__estop = True
+    _start_reset(dummy)
+    assert dummy._ArmHardwareNode__fault_reset_step == -1
+
+    dummy._ArmHardwareNode__estop = False
+    dummy._ArmHardwareNode__fault_reset_latched = False
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = False
+    _start_reset(dummy)
+    assert dummy._ArmHardwareNode__fault_reset_step == -1
+
+
+def test_fault_reset_is_edge_triggered():
+    dummy = _reset_dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+
+    _start_reset(dummy)
+    dummy._ArmHardwareNode__fault_reset_step = 1
+    dummy._ArmHardwareNode__fault_reset_wait = 5
+
+    _start_reset(dummy)
+    assert dummy._ArmHardwareNode__fault_reset_step == 1
+    assert dummy._ArmHardwareNode__fault_reset_wait == 5
+
+    ArmHardwareNode._ArmHardwareNode__fault_reset_callback(
+        dummy, Bool(data=False))
+    assert dummy._ArmHardwareNode__fault_reset_latched is False
+
+
+def test_fault_reset_reports_failure_after_all_attempts():
+    dummy = _reset_dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__drive_faulted[ArmJoint.BASE] = True
+
+    _start_reset(dummy)
+    _run_reset(dummy, clear_fault=False)
+
+    assert dummy._ArmHardwareNode__fault_reset_step == -1
+    assert any(
+        "incomplete" in message for message in dummy.logger.messages)
+
+
+def test_hold_refresh_is_a_no_op_during_fault_reset():
+    dummy = _reset_dummy()
+    dummy.arm_enabled = False
+    dummy._ArmHardwareNode__fault_reset_step = 0
+
+    ArmHardwareNode._ArmHardwareNode__refresh_hold(dummy)
+
+    assert dummy.held is False
+    assert dummy.published == []

@@ -418,6 +418,9 @@ final defense-in-depth layer, not a policy owner.
 - MUST publish `/ARM/STATE/DRIVE_FAULT` with the indices of OpenCAN drives
   whose CiA 402 statusword fault bit is set, and log each transition. This is
   diagnostic only: it MUST NOT by itself disarm the arm or gate `/ARM/READY`.
+- MUST run the explicit `/ARM/HARDWARE/FAULT_RESET` sequence only while the
+  arm is disabled, torque is enabled, and E-stop is clear, and MUST only
+  target drives that are currently reporting a fault.
 - MUST reject non-finite targets.
 - MUST enforce its final hardware envelope. A target outside the envelope is
   dropped or clamped with an error, never silently passed through.
@@ -595,6 +598,7 @@ updated together.
 | `/ARM/JOINT/TARGET_GRIPPER` | end effector | hardware | Gripper target |
 | `/ARM/END_EFFECTOR/COMMAND` | arm master | end effector | Gated gripper/solenoid command |
 | `/ARM/HARDWARE/FIRE_SOLENOID` | end effector | hardware | One-shot solenoid strike |
+| `/ARM/HARDWARE/FAULT_RESET` | operator | hardware | One-shot CiA 402 fault-reset request |
 
 `ArmJointsPose.source` is provenance only. It identifies the producer for
 diagnostics and authorization. It never selects a limit mode, lock set, or

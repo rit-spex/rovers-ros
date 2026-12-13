@@ -101,6 +101,7 @@ class OPEN_CAN:
         SET_DECEL = 14         # profile deceleration (0x6084)
         SET_MAX_ACCEL = 15     # max acceleration (0x60C5)
         SET_MAX_DECEL = 16     # max deceleration (0x60C6)
+        SET_CONTROLWORD = 17   # raw controlword write (0x6040)
 
     # CANopen SDO command specifier: byte 0 of the frame.
     #
@@ -175,6 +176,7 @@ class OPEN_CAN:
         ID.SET_DECEL: OBJECT.PROFILE_DECELERATION,
         ID.SET_MAX_ACCEL: OBJECT.MAX_ACCELERATION,
         ID.SET_MAX_DECEL: OBJECT.MAX_DECELERATION,
+        ID.SET_CONTROLWORD: OBJECT.CONTROLWORD,
     }
 
     # SDO command specifier for each high-level operation.
@@ -196,6 +198,7 @@ class OPEN_CAN:
         ID.SET_DECEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_ACCEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_DECEL: MESSAGE_TYPE.WRITE_4,
+        ID.SET_CONTROLWORD: MESSAGE_TYPE.WRITE_2,
     }
 
     # Number of payload bytes written for each write operation.
@@ -209,6 +212,7 @@ class OPEN_CAN:
         ID.SET_DECEL: 4,
         ID.SET_MAX_ACCEL: 4,
         ID.SET_MAX_DECEL: 4,
+        ID.SET_CONTROLWORD: 2,
     }
 
     READ_COMMANDS = frozenset({
@@ -509,6 +513,20 @@ class OpenCanHandler:
         for motor_idx in JOINT_MESSAGE_IDS:
             self.set_profile_velocity(
                 motor_idx, ARM_MOTOR_PARAMS[motor_idx].max_speed)
+
+    def set_controlword_for(self, motor_idx: ArmJoint, value: int) -> None:
+        """Write a raw CiA 402 controlword to one OpenCAN motor.
+
+        The normal enable path goes through :meth:`set_enabled`, which maps
+        its boolean to the configured enable mask.  The fault-reset
+        handshake needs the exact CiA 402 controlword values (0x06 shutdown,
+        0x86 shutdown + fault-reset bit), so it writes them verbatim here.
+        """
+        message_id = self._get_message_id(motor_idx)
+        if message_id is None:
+            return
+        self._send_command(
+            message_id, int(value), OPEN_CAN.ID.SET_CONTROLWORD)
 
     # ------------------------------------------------------------------
     # Public API: read requests

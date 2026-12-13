@@ -224,6 +224,9 @@ VELOCITY_TOPIC = "/ARM/CMD_VELOCITY"
 # A fired solenoid is an event, not a target state: one message sends one
 # strike, and the Teensy retracts the solenoid on its own.
 FIRE_SOLENOID_TOPIC = "/ARM/HARDWARE/FIRE_SOLENOID"
+# Explicit CiA 402 fault-reset request.  `true` starts one reset sequence;
+# `false` only re-arms the edge latch.
+ARM_FAULT_RESET_TOPIC = "/ARM/HARDWARE/FAULT_RESET"
 
 # The master owns this topic and forwards only the gripper/solenoid
 # commands the end effector executes.

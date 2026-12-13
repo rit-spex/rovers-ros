@@ -207,6 +207,7 @@ Inputs:
 | --- | --- | --- |
 | `/ARM/JOINT/TARGET_*` | `std_msgs/Float32` | Joint targets [rad]; ignored unless the arm is enabled |
 | `/ARM/HARDWARE/FIRE_SOLENOID` | `std_msgs/Bool` | `true` fires one strike; `false` is ignored |
+| `/ARM/HARDWARE/FAULT_RESET` | `std_msgs/Bool` | One `true` edge starts a CiA 402 reset; only while disabled, torque on, E-stop clear |
 | `/ARM/STATE/ENABLED` | `std_msgs/Bool` | Arm enable level from the global rover master |
 | `/ESTOP` | `std_msgs/Bool` | Level-triggered stop latch |
 | `/ARM/HARDWARE/TORQUE_ENABLED` | `std_msgs/Bool` | OpenCAN torque level published by the arm master; the hardware follows it |
@@ -251,6 +252,12 @@ Safety behaviour:
 - Statusword and error code are polled every 10 cycles. A drive that trips
   its fault bit is logged and listed on `/ARM/STATE/DRIVE_FAULT`. This is
   observational only: it neither disarms the arm nor gates `/ARM/READY`.
+- `/ARM/HARDWARE/FAULT_RESET` runs the CiA 402 shutdown / reset-edge /
+  shutdown handshake with paced settle, pulse, and confirm waits, retrying a
+  few times. It is refused while the arm is enabled, torque is off, or the
+  E-stop is latched, and it only targets joints already reporting a fault.
+  The reset leaves the drives in Shutdown; the next level-triggered enable
+  message re-arms them.
 - `destroy_node()` makes a best-effort attempt to disable the motors.
 
 ## `arm_end_effector_node`
