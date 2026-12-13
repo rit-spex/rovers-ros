@@ -8,9 +8,10 @@ from helpers.arm_constants import (
     ArmJoint,
     ARM_MOTOR_PARAMS,
     JOINT_MESSAGE_IDS,
+    MOTOR_IP_JOINTS,
     MOTOR_PROFILE_ACCEL_RAD_S2,
-    MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
+    MOTOR_PP_PROFILE_MODE,
 )
 from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
 from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
@@ -90,9 +91,9 @@ def test_hold_position_writes_the_measured_angle_as_target():
     """The E-stop hold uses the same target-position write as a move."""
     node = _Node()
     handler = OpenCanHandler(node)
-    handler.hold_position(ArmJoint.SHOULDER, 0.25)
+    handler.hold_position(ArmJoint.BASE, 0.25)
 
-    params = ARM_MOTOR_PARAMS[ArmJoint.SHOULDER]
+    params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
     ticks = int(0.25 * params.ticks_per_rad) + params.tick_offset
     message = node.sent
     assert message.signals["MESSAGE_TYPE"].value == (
@@ -436,31 +437,115 @@ def test_set_max_acceleration_writes_ticks_to_0x60C5():
     assert message.signals["OPCODE_MSB"].value == 0x60
 
 
-def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
+def test_configure_profiles_splits_ip_and_profile_position_modes():
     node = _Node()
     handler = OpenCanHandler(node)
     handler.configure_profiles()
 
-    # Mode, profile accel, profile decel, max accel, max decel per motor.
-    frames = node.published
-    assert len(frames) == 5 * len(JOINT_MESSAGE_IDS)
+    # A Profile Position motor gets mode, velocity, and four ramp objects; an
+    # IP motor gets mode plus the two 0x60C2 subindices.
+    pp_count = len(JOINT_MESSAGE_IDS) - len(MOTOR_IP_JOINTS)
+    ip_count = len(MOTOR_IP_JOINTS)
+    assert len(node.published) == 6 * pp_count + 3 * ip_count
 
-    mode_frame = frames[0]
-    assert mode_frame.signals["OPCODE_LSB"].value == 0x60
-    assert mode_frame.signals["OPCODE_MSB"].value == 0x60
-    assert _payload(mode_frame) == [MOTOR_PROFILE_MODE, 0, 0, 0]
+    modes = {}
+    for message in node.published:
+        index = (
+            message.signals["OPCODE_LSB"].value
+            | (message.signals["OPCODE_MSB"].value << 8))
+        if index == 0x6060:
+            modes[message.id] = _payload(message)[0]
+    for motor_idx in JOINT_MESSAGE_IDS:
+        expected = (
+            MOTOR_PROFILE_MODE if motor_idx in MOTOR_IP_JOINTS
+            else MOTOR_PP_PROFILE_MODE)
+        assert modes[JOINT_MESSAGE_IDS[motor_idx]] == expected
 
-    # The accel payload is converted through the motor's tick calibration
+    # The PP accel payload is converted through the motor's tick calibration
     # and must be positive even when ticks_per_rad is negative.
     params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
-    accel_frame = frames[1]
-    assert accel_frame.signals["OPCODE_LSB"].value == 0x83
+    accel = [
+        message for message in node.published
+        if message.id == JOINT_MESSAGE_IDS[ArmJoint.BASE]
+        and (message.signals["OPCODE_LSB"].value
+             | (message.signals["OPCODE_MSB"].value << 8)) == 0x6083
+    ][0]
     ticks = int(MOTOR_PROFILE_ACCEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(accel_frame) == [
+    assert _payload(accel) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
 
-    decel_frame = frames[2]
-    assert decel_frame.signals["OPCODE_LSB"].value == 0x84
-    ticks = int(MOTOR_PROFILE_DECEL_RAD_S2 * abs(params.ticks_per_rad))
-    assert _payload(decel_frame) == [
-        (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+def test_ip_and_profile_position_modes_are_assigned_per_joint():
+    handler = OpenCanHandler(_Node())
+
+    assert handler.is_ip(ArmJoint.SHOULDER)
+    assert handler.expected_mode(ArmJoint.SHOULDER) == MOTOR_PROFILE_MODE
+    assert not handler.is_ip(ArmJoint.BASE)
+    assert handler.expected_mode(ArmJoint.BASE) == MOTOR_PP_PROFILE_MODE
+    assert handler.enable_controlword(ArmJoint.SHOULDER) == 0x1F
+    assert handler.enable_controlword(ArmJoint.BASE) == 0x2F
+
+
+def test_ip_target_streams_through_0x60C1():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.send_angle(ArmJoint.SHOULDER, 0.5)
+
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_4)
+    assert message.signals["OPCODE_LSB"].value == 0xC1
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert message.signals["EMPTY"].value == 1
+
+
+def test_ip_hold_streams_through_0x60C1():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.hold_ticks(ArmJoint.SHOULDER, 1234)
+
+    message = node.sent
+    assert message.signals["OPCODE_LSB"].value == 0xC1
+    assert message.signals["EMPTY"].value == 1
+    assert _payload(message)[0] == (1234 & 0xFF)
+
+
+def test_set_interpolation_time_writes_value_and_exponent():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_interpolation_time(ArmJoint.SHOULDER, 5, -2)
+
+    assert len(node.published) == 2
+    assert [m.signals["EMPTY"].value for m in node.published] == [1, 2]
+    assert [_payload(m)[0] for m in node.published] == [5, 0xFE]
+
+
+def test_set_interpolation_time_refuses_a_pp_joint():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_interpolation_time(ArmJoint.BASE, 5, -2)
+
+    assert node.published == []
+    assert any(
+        "Refusing interpolation" in text for text in node.logger.messages)
+
+
+def test_request_interpolation_time_asks_only_for_ip_joints():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.request_interpolation_time()
+
+    assert len(node.published) == 2 * len(MOTOR_IP_JOINTS)
+    assert {message.id for message in node.published} == {
+        JOINT_MESSAGE_IDS[motor_idx] for motor_idx in MOTOR_IP_JOINTS}
+
+
+def test_decode_interpolation_time_returns_the_subindex():
+    handler = OpenCanHandler(_Node())
+    first = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_1, 0x60C2, 5, 1, subindex=1)
+    second = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_1, 0x60C2, 0xFE, 1, subindex=2)
+
+    assert handler.decode_interpolation_time(first) == (1, 5)
+    assert handler.decode_interpolation_time(second) == (2, 0xFE)

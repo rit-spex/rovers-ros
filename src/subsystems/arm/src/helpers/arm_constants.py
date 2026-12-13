@@ -787,10 +787,24 @@ ARM_MOTOR_MAX_ANG_VEL = [
 MAX_ANG_VEL = min(ARM_MOTOR_MAX_ANG_VEL)
 ANGULAR_SPEED_RAMP_TIME = 1.0
 
-# CiA 402 drive-profile configuration written to every OpenCAN motor on the
-# enable edge.  Values are joint-space [rad/s^2]; the handler converts them
-# to encoder pulses/s^2 with each motor's ticks_per_rad.
-MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
+# CiA 402 drive-profile configuration written to the OpenCAN motors on the
+# enable edge.  Only the joints listed in MOTOR_IP_JOINTS run Interpolated
+# Position (IP) mode; every other OpenCAN joint stays in Profile Position, so
+# a drive that rejects IP is one constant away from the known-good path.
+# An empty tuple means every OpenCAN joint runs Profile Position.
+MOTOR_IP_JOINTS = (ArmJoint.SHOULDER,)
+MOTOR_PROFILE_MODE = 7  # 0x6060: 7 = Interpolated Position (IP)
+MOTOR_PP_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
+# 0x60C2 interpolation time period = value * 10**exponent seconds.
+# 5 * 10^-2 = 50 ms, one 40 ms control period plus margin.  The stream still
+# writes 0x60C1 every control cycle, so the drive keeps one point buffered
+# ahead instead of running dry on timer jitter or a dropped frame.
+MOTOR_INTERPOLATION_TIME_VALUE = 5
+MOTOR_INTERPOLATION_TIME_EXPONENT = -2
+# Enable controlwords.  IP sets bit 4 (enable interpolation); Profile
+# Position sets bit 4 (new set-point) and bit 5 (change set immediately).
+MOTOR_IP_CONTROLWORD = 0x1F
+MOTOR_PP_CONTROLWORD = 0x2F
 MOTOR_PROFILE_ACCEL_RAD_S2 = 1.5
 MOTOR_PROFILE_DECEL_RAD_S2 = 2.0
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
