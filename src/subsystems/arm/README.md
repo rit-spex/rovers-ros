@@ -57,7 +57,28 @@ src/subsystems/arm/
 | `arm_master_node` | implemented | Control ownership, readiness, arm state, and authorized pose stream |
 | `arm_cobot_node` | implemented | Compliant manual guidance (position admittance) |
 | `arm_calibration_node` | implemented (tool) | Scripted static poses for gravity-model calibration |
-| `arm_sniffer_node` | implemented (debug) | Read-only joint, torque, and state logger |
+| `arm_sniffer_node` | implemented (debug) | Read-only joint, torque, hardware-state, and readiness logger |
+
+## `arm_sniffer_node`
+
+Run it directly; it is deliberately not part of a launch file:
+
+```bash
+ros2 run arm arm_sniffer_node
+```
+
+Every second it prints a two-column state block and a per-joint table. The
+state block includes the commanded enable level, E-stop, `/ARM/READY`, the
+control source, `/ARM/STATE/HARDWARE_ARMED`, the applied OpenCAN torque level,
+the authorized-pose age/source, the target-stream age, the active action,
+the locked and drive-fault joint lists, planar/flipped/zenith flags, and the
+last refused-command reason.
+
+The joint table shows measured angle, target, delta, and the age of the last
+measured sample. An age suffixed with `*` means that joint's feedback is
+older than `FEEDBACK_TIMEOUT_SEC`, which is enough to keep the arm from
+becoming ready. A `waiting` target column means the safety limits node has
+not written any target for that joint.
 
 ## Limit modes and joint locks
 

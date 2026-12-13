@@ -1,4 +1,5 @@
-"""Debug sniffer for the implemented arm joint and state topics.
+"""
+Debug sniffer for the implemented arm joint and state topics.
 
 This node is intentionally not part of the launch files: it is noisy,
 read-only, and only useful while debugging.  Run it explicitly with::
@@ -6,6 +7,12 @@ read-only, and only useful while debugging.  Run it explicitly with::
     ros2 run arm arm_sniffer_node
 
 Every second it prints one compact snapshot: a state block and a joint table.
+The state block includes the hardware readiness levels (enabled, armed,
+torque), the drive fault list, the authorized-pose source/age, the target
+stream age, and the last refused-command reason.  The joint table adds the
+age of each measured angle so a silent drive is visible even when its last
+sample is still non-zero.
+
 Pass ``-p joint_log_path:=/path/to/joints.csv`` to also stream every control
 cycle's measured and commanded joint angles to a CSV file.
 """
@@ -14,6 +21,7 @@ import math
 import time
 
 import rclpy
+from custom_interfaces.msg import ArmJointsRequest
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
@@ -21,22 +29,39 @@ from std_msgs.msg import (
     Bool,
     Float32,
     Int8,
+    String,
     UInt8,
     UInt8MultiArray,
+    UInt32,
 )
 
 from helpers.arm_constants import (
+    ACTION_ACTIVE_FLIPPING,
+    ACTION_ACTIVE_GUIDE,
+    ACTION_ACTIVE_HOMING,
+    ACTION_ACTIVE_IDLE,
+    ACTION_ACTIVE_RESTING,
     ACTION_ACTIVE_TOPIC,
+    ACTION_ACTIVE_ZENITH,
     ARM_CONTROL_SOURCE_TOPIC,
+    ARM_DRIVE_FAULT_TOPIC,
     ARM_ENABLED_TOPIC,
+    ARM_ERROR_REASON_TOPIC,
+    ARM_ERROR_TOPIC,
+    ARM_FLIPPED_TOPIC,
+    ARM_HARDWARE_ARMED_TOPIC,
     ARM_JOINT_NAMES,
     ARM_JOINTS,
+    ARM_JOINTS_POSE_TOPIC,
     ARM_LIMIT_MODE_TOPIC,
     ARM_LOCKED_JOINTS_TOPIC,
     ARM_PLANAR_TOPIC,
     ARM_READY_TOPIC,
+    ARM_TORQUE_STATE_TOPIC,
+    ARM_ZENITH_TOPIC,
     DT,
     ESTOP_TOPIC,
+    FEEDBACK_TIMEOUT_SEC,
     JOINT_CURRENT_TOPICS,
     JOINT_MOTOR_CURRENT_TOPICS,
     JOINT_TARGET_TOPICS,
@@ -55,6 +80,15 @@ JOINT_LOG_FIELDS = (
     *(f"motor_i_{name}" for name in PRIMARY_JOINT_NAMES),
 )
 
+ACTION_NAMES = {
+    ACTION_ACTIVE_IDLE: "idle",
+    ACTION_ACTIVE_HOMING: "homing",
+    ACTION_ACTIVE_FLIPPING: "flipping",
+    ACTION_ACTIVE_ZENITH: "zenith",
+    ACTION_ACTIVE_RESTING: "resting",
+    ACTION_ACTIVE_GUIDE: "guide",
+}
+
 
 def format_angle(value):
     """Format one angle [rad] in degrees, or a waiting marker."""
@@ -63,6 +97,21 @@ def format_angle(value):
     if math.isnan(value):
         return "nan"
     return f"{math.degrees(value):8.2f}"
+
+
+def format_age(age):
+    """Format an age in seconds, or a waiting marker."""
+    if age is None:
+        return "waiting"
+    return f"{age:5.2f}s"
+
+
+def format_joint_age(age):
+    """Format one feedback age, marking samples older than the timeout."""
+    if age is None:
+        return "waiting"
+    suffix = "*" if age > FEEDBACK_TIMEOUT_SEC else ""
+    return f"{age:.2f}{suffix}"
 
 
 def format_locked_joints(indices, names):
@@ -83,6 +132,8 @@ class ArmSnifferNode(Node):
 
         self.__current = [None] * len(ARM_JOINTS)
         self.__target = [None] * len(ARM_JOINTS)
+        self.__current_at = [None] * len(ARM_JOINTS)
+        self.__target_at = [None] * len(ARM_JOINTS)
         self.__torque = dict.fromkeys(PRIMARY_JOINT_NAMES)
         self.__motor_current = dict.fromkeys(PRIMARY_JOINT_NAMES)
         self.__arm_enabled = None
@@ -92,7 +143,16 @@ class ArmSnifferNode(Node):
         self.__limit_mode = None
         self.__locked_joints = None
         self.__planar = None
+        self.__flipped = None
+        self.__zenith = None
         self.__active = None
+        self.__armed = None
+        self.__torque_enabled = None
+        self.__drive_faults = None
+        self.__pose_at = None
+        self.__pose_source = ""
+        self.__error_reason = ""
+        self.__error_reason_at = None
 
         # Optional per-cycle joint log.  Empty path keeps file logging off.
         self.declare_parameter("joint_log_path", "")
@@ -110,13 +170,15 @@ class ArmSnifferNode(Node):
             self.create_subscription(
                 Float32,
                 JOINT_CURRENT_TOPICS[joint],
-                self.__make_angle_callback(self.__current, index),
+                self.__make_angle_callback(
+                    self.__current, index, self.__current_at),
                 10,
             )
             self.create_subscription(
                 Float32,
                 JOINT_TARGET_TOPICS[joint],
-                self.__make_angle_callback(self.__target, index),
+                self.__make_angle_callback(
+                    self.__target, index, self.__target_at),
                 10,
             )
 
@@ -141,6 +203,22 @@ class ArmSnifferNode(Node):
         self.create_subscription(
             Bool, ARM_READY_TOPIC, self.__on_ready_received, 10)
         self.create_subscription(
+            Bool, ARM_HARDWARE_ARMED_TOPIC, self.__on_armed_received, 10)
+        self.create_subscription(
+            Bool, ARM_TORQUE_STATE_TOPIC,
+            self.__on_torque_enabled_received, 10)
+        self.create_subscription(
+            UInt8MultiArray, ARM_DRIVE_FAULT_TOPIC,
+            self.__on_drive_fault_received, 10)
+        self.create_subscription(
+            ArmJointsRequest, ARM_JOINTS_POSE_TOPIC,
+            self.__on_pose_received, 10)
+        self.create_subscription(
+            UInt32, ARM_ERROR_TOPIC, self.__on_error_received, 10)
+        self.create_subscription(
+            String, ARM_ERROR_REASON_TOPIC,
+            self.__on_error_reason_received, 10)
+        self.create_subscription(
             UInt8,
             ARM_CONTROL_SOURCE_TOPIC,
             self.__on_control_source_received,
@@ -157,6 +235,10 @@ class ArmSnifferNode(Node):
         self.create_subscription(
             Bool, ARM_PLANAR_TOPIC, self.__on_planar_received, 10)
         self.create_subscription(
+            Bool, ARM_FLIPPED_TOPIC, self.__on_flipped_received, 10)
+        self.create_subscription(
+            Bool, ARM_ZENITH_TOPIC, self.__on_zenith_received, 10)
+        self.create_subscription(
             Int8, ACTION_ACTIVE_TOPIC, self.__on_active_received, 10)
 
         self.create_timer(SNIFFER_PERIOD_SEC, self.__print_report)
@@ -167,11 +249,12 @@ class ArmSnifferNode(Node):
     # Subscription callbacks
     # ------------------------------------------------------------------
 
-    def __make_angle_callback(self, store, index):
-        """Build a callback that stores one joint angle [rad]."""
+    def __make_angle_callback(self, store, index, times):
+        """Build a callback that stores one joint angle [rad] and its age."""
         def callback(msg: Float32):
             """Store one measured or commanded joint angle."""
             store[index] = float(msg.data)
+            times[index] = time.monotonic()
         return callback
 
     def __make_value_callback(self, store, key):
@@ -192,6 +275,32 @@ class ArmSnifferNode(Node):
     def __on_ready_received(self, msg: Bool):
         """Track the master's arm-wide readiness level."""
         self.__ready = bool(msg.data)
+
+    def __on_armed_received(self, msg: Bool):
+        """Track whether the hardware completed its IP enable sequence."""
+        self.__armed = bool(msg.data)
+
+    def __on_torque_enabled_received(self, msg: Bool):
+        """Track the hardware-applied OpenCAN torque level."""
+        self.__torque_enabled = bool(msg.data)
+
+    def __on_drive_fault_received(self, msg: UInt8MultiArray):
+        """Track the faulted / not-operation-enabled joint indices."""
+        self.__drive_faults = [int(index) for index in msg.data]
+
+    def __on_pose_received(self, msg: ArmJointsRequest):
+        """Track the authorized pose source and its freshness."""
+        self.__pose_at = time.monotonic()
+        self.__pose_source = str(msg.pose.source)
+
+    def __on_error_received(self, msg: UInt32):
+        """Track the last refused-command event sequence."""
+        self.__error_reason_at = time.monotonic()
+
+    def __on_error_reason_received(self, msg: String):
+        """Track the last refused-command reason text."""
+        self.__error_reason = str(msg.data)
+        self.__error_reason_at = time.monotonic()
 
     def __on_control_source_received(self, msg: UInt8):
         """Track the current arm control source."""
@@ -214,6 +323,14 @@ class ArmSnifferNode(Node):
     def __on_planar_received(self, msg: Bool):
         """Track the planar modifier state."""
         self.__planar = bool(msg.data)
+
+    def __on_flipped_received(self, msg: Bool):
+        """Track the authoritative flipped side."""
+        self.__flipped = bool(msg.data)
+
+    def __on_zenith_received(self, msg: Bool):
+        """Track the observed zenith-region flag."""
+        self.__zenith = bool(msg.data)
 
     def __on_active_received(self, msg: Int8):
         """Track the action driver's active action value."""
@@ -267,12 +384,22 @@ class ArmSnifferNode(Node):
             ("e-stop", self.__format_bool(self.__estop)),
             ("ready", self.__format_bool(self.__ready)),
             ("control", self.__format_control_source()),
+            ("armed", self.__format_bool(self.__armed)),
+            ("torque", self.__format_bool(self.__torque_enabled)),
+            ("pose", self.__format_pose()),
+            ("targets", self.__format_targets()),
         ]
         right_rows = [
             ("limit", self.__format_limit_mode()),
             ("locked", format_locked_joints(
                 self.__locked_joints, ARM_JOINT_NAMES)),
             ("planar", self.__format_bool(self.__planar)),
+            ("flipped", self.__format_bool(self.__flipped)),
+            ("zenith", self.__format_bool(self.__zenith)),
+            ("action", self.__format_action()),
+            ("faults", format_locked_joints(
+                self.__drive_faults, ARM_JOINT_NAMES)),
+            ("error", self.__format_error()),
         ]
 
         left_cells = [
@@ -285,15 +412,23 @@ class ArmSnifferNode(Node):
             prefix = "ARM   " if index == 0 else "      "
             lines.append(
                 f"{prefix}{left_cell:<{left_width}}"
-                f"{right_label:<7}: {right_value}")
+                f"{right_label:<8}: {right_value}")
 
         lines.append(
             f"      {'joint':<12} {'cur(deg)':>8} "
-            f"{'tgt(deg)':>8} {'dlt(deg)':>8}")
+            f"{'tgt(deg)':>8} {'dlt(deg)':>8} {'age(s)':>7}")
 
+        stale_seen = False
         for index, joint in enumerate(ARM_JOINTS):
             current = self.__current[index]
             target = self.__target[index]
+            current_at = self.__current_at[index]
+            age = (
+                None if current_at is None
+                else time.monotonic() - current_at
+            )
+            if age is not None and age > FEEDBACK_TIMEOUT_SEC:
+                stale_seen = True
             delta = (
                 target - current
                 if current is not None and target is not None
@@ -301,8 +436,14 @@ class ArmSnifferNode(Node):
             )
             lines.append(
                 f"      {joint:<12} {format_angle(current):>8} "
-                f"{format_angle(target):>8} {format_angle(delta):>8}"
+                f"{format_angle(target):>8} {format_angle(delta):>8} "
+                f"{format_joint_age(age):>7}"
             )
+
+        if stale_seen:
+            lines.append(
+                f"      * measured angle older than "
+                f"{FEEDBACK_TIMEOUT_SEC:.2f} s")
 
         self.get_logger().info("\n".join(lines))
 
@@ -323,6 +464,40 @@ class ArmSnifferNode(Node):
         if self.__limit_mode is None:
             return "waiting"
         return self.__limit_mode.name
+
+    def __format_action(self):
+        """Format the action driver's active substate."""
+        if self.__active is None:
+            return "waiting"
+        return ACTION_NAMES.get(self.__active, f"unknown({self.__active})")
+
+    def __format_pose(self):
+        """Format the authorized-pose age and producer source."""
+        if self.__pose_at is None:
+            return "waiting"
+        age = time.monotonic() - self.__pose_at
+        return f"{format_age(age)} {self.__pose_source or '?'}"
+
+    def __format_targets(self):
+        """Format the age of the most recent joint-target sample."""
+        latest = max(
+            (stamp for stamp in self.__target_at if stamp is not None),
+            default=None)
+        if latest is None:
+            return "waiting"
+        return format_age(time.monotonic() - latest)
+
+    def __format_error(self):
+        """Format the last refused-command reason and its age."""
+        reason = self.__error_reason.strip()
+        if not reason:
+            return "none"
+        if len(reason) > 48:
+            reason = reason[:45] + "..."
+        if self.__error_reason_at is None:
+            return reason
+        age = time.monotonic() - self.__error_reason_at
+        return f"{reason} ({age:.0f}s)"
 
     def destroy_node(self):
         """Close the optional joint log before shutting the node down."""
