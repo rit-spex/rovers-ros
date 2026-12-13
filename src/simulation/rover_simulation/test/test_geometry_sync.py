@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+import numpy as np
 import pytest
 import xacro
 import yaml
@@ -33,6 +34,11 @@ GEOMETRY_ARGS = {
     "arm_a3": geometry.ARM_GRIPPER_M,
     "max_wheel_effort": motors.DRIVE_STALL_TORQUE_NM,
     "max_wheel_velocity": motors.DRIVE_FREE_SPEED_RAD_S,
+    "arm_base_effort": motors.ARM_BASE_EFFORT_NM,
+    "arm_shoulder_effort": motors.ARM_SHOULDER_EFFORT_NM,
+    "arm_elbow_effort": motors.ARM_ELBOW_EFFORT_NM,
+    "arm_wrist_effort": motors.ARM_WRIST_EFFORT_NM,
+    "arm_gripper_effort": motors.ARM_GRIPPER_EFFORT_NM,
 }
 
 
@@ -195,6 +201,24 @@ def _processed_urdf() -> ET.Element:
         mappings={"robot_config": "arm_drivebase"},
     ).toxml()
     return ET.fromstring(xml)
+
+
+def test_arm_joint_limits_carry_the_motor_nameplate():
+    """Arm effort ceilings use the Tinsmith and Dynamixel servos."""
+    root = _processed_urdf()
+    expected = {
+        "arm_base_joint": motors.ARM_TINSMITH_TORQUE_NM,
+        "arm_shoulder_joint": motors.ARM_TINSMITH_TORQUE_NM,
+        "arm_elbow_joint": motors.ARM_TINSMITH_TORQUE_NM,
+        "arm_wrist_bend_joint": motors.ARM_DYNAMIXEL_TORQUE_NM,
+        "arm_wrist_twist_joint": motors.ARM_DYNAMIXEL_TORQUE_NM,
+        "arm_gripper_joint": motors.ARM_DYNAMIXEL_TORQUE_NM,
+    }
+    for name, effort in expected.items():
+        joint = root.find(f"joint[@name='{name}']")
+        assert joint is not None, name
+        limit = joint.find("limit")
+        assert float(limit.attrib["effort"]) == pytest.approx(effort), name
 
 
 def test_chassis_bottom_sits_below_the_axle_plane():
@@ -703,6 +727,182 @@ def _link_visuals(link, mirror_y=False):
             material.attrib.get("name") if material is not None else None,
         ))
     return signature
+
+
+def _rotation_from_rpy(rpy):
+    """Return the 3x3 rotation matrix for fixed-axis roll/pitch/yaw."""
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ])
+
+
+def _rotation_about_axis(axis, angle):
+    """Return the 3x3 rotation matrix for an arbitrary unit axis."""
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    kx, ky, kz = axis
+    k = np.array([
+        [0.0, -kz, ky],
+        [kz, 0.0, -kx],
+        [-ky, kx, 0.0],
+    ])
+    return np.eye(3) + math.sin(angle) * k \
+        + (1.0 - math.cos(angle)) * (k @ k)
+
+
+def _urdf_tool_position(root, angles):
+    """Return the URDF tool position in the controller's arm frame [in].
+
+    The controller uses +Y forward, +X right, +Z up.  The URDF uses
+    +X forward, +Y left, +Z up, so the result is rotated back into the
+    controller convention for a direct comparison.
+    """
+    by_child = {
+        joint.find("child").attrib["link"]: joint
+        for joint in root.findall("joint")
+    }
+    ordered = []
+    link = "arm_tool_link"
+    while link in by_child:
+        joint = by_child[link]
+        ordered.append(joint)
+        link = joint.find("parent").attrib["link"]
+    ordered.reverse()
+
+    transform = np.eye(4)
+    for joint in ordered:
+        xyz, rpy = _xyz_rpy(joint)
+        origin = np.eye(4)
+        origin[:3, :3] = _rotation_from_rpy(rpy)
+        origin[:3, 3] = xyz
+        transform = transform @ origin
+        if joint.attrib["type"] != "revolute":
+            continue
+        axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
+        angle = math.radians(angles.get(joint.attrib["name"], 0.0))
+        motion = np.eye(4)
+        motion[:3, :3] = _rotation_about_axis(axis, angle)
+        transform = transform @ motion
+
+    # URDF (+X forward, +Y left) -> controller (+Y forward, +X right).
+    position = transform[:3, 3] / geometry.METERS_PER_INCH
+    return np.array([-position[1], position[0], position[2]])
+
+
+def _controller_tool_position(shoulder, elbow, wrist_bend):
+    """Return the analytic arm-model tool position [in] for planar pose.
+
+    This is the same chain as ``helpers.kinematics.model``: A0 up, then
+    shoulder, elbow and wrist-bend pitch joints with the A1/A2/A3 links.
+    The arm links are parallel, so the tool is a simple three-segment
+    planar chain in front of the base.
+    """
+    q1 = math.radians(shoulder)
+    q2 = q1 + math.radians(elbow)
+    q3 = q2 + math.radians(wrist_bend)
+    y = (
+        geometry.ARM_UPPER_ARM_IN * math.cos(q1)
+        + geometry.ARM_FOREARM_IN * math.cos(q2)
+        + geometry.ARM_GRIPPER_IN * math.cos(q3)
+    )
+    z = (
+        geometry.ARM_BASE_HEIGHT_IN
+        + geometry.ARM_UPPER_ARM_IN * math.sin(q1)
+        + geometry.ARM_FOREARM_IN * math.sin(q2)
+        + geometry.ARM_GRIPPER_IN * math.sin(q3)
+    )
+    return np.array([0.0, y, z])
+
+
+def test_arm_urdf_kinematics_match_the_controller_model():
+    """The sim arm must use the same joint-axis convention as the controller.
+
+    The xacro was once rewritten with shoulder/elbow/wrist-bend axes on Y and
+    links on Z.  The joint order stayed the same, but the same joint angle
+    then produced a different physical pose, so flip travelled down instead
+    of over the top and teleop planned against the wrong arm.  Compare the
+    URDF FK to the controller's analytic FK up to a constant base offset.
+    """
+    root = _processed_urdf()
+    home = [0.0, 45.0, -45.0, 0.0, 0.0]
+    home_angles = {
+        "arm_shoulder_joint": home[1],
+        "arm_elbow_joint": home[2],
+        "arm_wrist_bend_joint": home[3],
+        "arm_wrist_twist_joint": home[4],
+    }
+    offset = _urdf_tool_position(root, home_angles) \
+        - _controller_tool_position(home[1], home[2], home[3])
+
+    poses = (
+        home,
+        [0.0, 90.0, 0.0, 0.0, 0.0],
+        [0.0, 135.0, 45.0, 0.0, 0.0],
+        [0.0, 60.0, -15.0, 0.0, 0.0],
+        [0.0, 30.0, -90.0, 0.0, 0.0],
+    )
+    for pose in poses:
+        angles = {
+            "arm_shoulder_joint": pose[1],
+            "arm_elbow_joint": pose[2],
+            "arm_wrist_bend_joint": pose[3],
+            "arm_wrist_twist_joint": pose[4],
+        }
+        urdf = _urdf_tool_position(root, angles) - offset
+        expected = _controller_tool_position(pose[1], pose[2], pose[3])
+        assert urdf == pytest.approx(expected, abs=2.0), pose
+
+    # A flip from home must travel over the top and backwards, not fold down.
+    flip_angles = {
+        "arm_shoulder_joint": 135.0,
+        "arm_elbow_joint": 45.0,
+        "arm_wrist_bend_joint": 0.0,
+        "arm_wrist_twist_joint": 0.0,
+    }
+    flip = _urdf_tool_position(root, flip_angles) - offset
+    assert flip[1] < -30.0
+    assert flip[2] > 10.0
+
+    # Straight up must be high, not forward and below the base.
+    straight_angles = {
+        "arm_shoulder_joint": 90.0,
+        "arm_elbow_joint": 0.0,
+        "arm_wrist_bend_joint": 0.0,
+        "arm_wrist_twist_joint": 0.0,
+    }
+    straight = _urdf_tool_position(root, straight_angles) - offset
+    assert abs(straight[1]) < 2.0
+    assert straight[2] > 50.0
+
+
+def test_arm_xacro_keeps_the_controller_joint_convention():
+    """Guard the joint axes and base mount that define the controller frame."""
+    root = _processed_urdf()
+    for name in (
+        "arm_shoulder_joint",
+        "arm_elbow_joint",
+        "arm_wrist_bend_joint",
+    ):
+        joint = root.find(f"joint[@name='{name}']")
+        assert joint is not None, name
+        axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
+        assert axis == pytest.approx([1.0, 0.0, 0.0]), name
+
+    twist = root.find("joint[@name='arm_wrist_twist_joint']")
+    assert twist is not None
+    axis = [float(v) for v in twist.find("axis").attrib["xyz"].split()]
+    assert axis == pytest.approx([0.0, 1.0, 0.0])
+
+    mount = root.find("joint[@name='arm_base_mount_joint']")
+    assert mount is not None
+    _, rpy = _xyz_rpy(mount)
+    assert rpy == pytest.approx((0.0, 0.0, -math.pi / 2.0))
 
 
 def test_arm_base_is_centered_on_the_chassis_top():

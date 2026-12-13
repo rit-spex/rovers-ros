@@ -94,7 +94,10 @@ or OpenCAN-torque-disabled, and follows the action driver's torque level
 without owning the resting latch or restore policy. Once the arm has been
 enabled, an E-stop or disable holds the measured pose. Before the first
 enabled tick it keeps the boot target instead, so a controller that is still
-starting cannot latch the gravity sag and park the arm below home. The arm-specific node contracts and shared constants are
+starting cannot latch the gravity sag and park the arm below home. It also
+publishes `/ARM/STATE/HARDWARE_ARMED` and `/ARM/STATE/TORQUE_ENABLED` so the
+arm master's readiness contract is the same in simulation and on hardware. The
+arm-specific node contracts and shared constants are
 documented in `src/subsystems/arm/README.md`.
 
 The arm joints set their Gazebo `initial_value` to `HOMING_TARGET` in

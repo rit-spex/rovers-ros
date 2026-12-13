@@ -18,9 +18,10 @@ def generate_launch_description():
     # Process the URDF file
     pkg_path = get_package_share_directory('rover_simulation')
     xacro_file = os.path.join(pkg_path, 'description', 'robot.urdf.xacro')
-    # Pass the shared geometry constants into xacro so the simulated model,
-    # the drivebase node, and the controller config all describe the same
-    # rover. The xacro defaults mirror these values for standalone use.
+    # Pass the shared geometry and motor constants into xacro so the
+    # simulated model, the drivebase node, and the controller config all
+    # describe the same rover. The xacro defaults mirror these values for
+    # standalone use.
     geometry_args = {
         'wheel_radius': geometry.WHEEL_RADIUS_M,
         'wheel_separation': geometry.WHEEL_PARALLEL_AXIS_DISTANCE_M,
@@ -37,6 +38,11 @@ def generate_launch_description():
         'arm_a3': geometry.ARM_GRIPPER_M,
         'max_wheel_effort': motors.DRIVE_STALL_TORQUE_NM,
         'max_wheel_velocity': motors.DRIVE_FREE_SPEED_RAD_S,
+        'arm_base_effort': motors.ARM_BASE_EFFORT_NM,
+        'arm_shoulder_effort': motors.ARM_SHOULDER_EFFORT_NM,
+        'arm_elbow_effort': motors.ARM_ELBOW_EFFORT_NM,
+        'arm_wrist_effort': motors.ARM_WRIST_EFFORT_NM,
+        'arm_gripper_effort': motors.ARM_GRIPPER_EFFORT_NM,
     }
     xacro_command = ['xacro ', xacro_file, ' robot_config:=', robot_config]
     for name, value in geometry_args.items():
