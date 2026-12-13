@@ -119,15 +119,19 @@ class _Dummy:
             Bool(data=self.arm_enabled))
 
     def _ArmHardwareNode__preload_pp_targets(self):
+        preloaded = set()
         for motor_idx in JOINT_MESSAGE_IDS:
             ticks = self._ArmHardwareNode__motors_actual_ticks.get(
                 motor_idx)
             if ticks is not None:
                 self.set_target_position_ticks(motor_idx, ticks)
+                preloaded.add(motor_idx)
                 continue
             angle = self._ArmHardwareNode__motors_actual_angles[motor_idx]
             if math.isfinite(angle):
                 self.set_target_position(motor_idx, float(angle))
+                preloaded.add(motor_idx)
+        return preloaded
 
     def _ArmHardwareNode__ip_mode_confirmed(self):
         return ArmHardwareNode._ArmHardwareNode__ip_mode_confirmed(self)
@@ -210,6 +214,9 @@ class _Dummy:
 
     def set_enabled(self, enabled):
         self.open_can_calls.append(enabled)
+
+    def set_enabled_for(self, motor_idx, enabled):
+        self.calls.append(("enable_for", motor_idx, enabled))
 
     def get_logger(self):
         return self.logger
@@ -585,7 +592,7 @@ def test_enable_refuses_0x1f_when_interp_period_is_not_confirmed():
 
     ArmHardwareNode._ArmHardwareNode__on_arm_enable_received(
         dummy, Bool(data=True))
-    _run_ip_enable(dummy, interp=(5, -2))
+    _run_ip_enable(dummy, interp=(4, -2))
 
     assert dummy.arm_enabled is False
     assert ("controlword", 0x1F) not in dummy.calls
@@ -787,7 +794,29 @@ def test_enable_reassert_refreshes_the_pp_guard():
         dummy, Bool(data=True))
 
     assert ("pp_target", ArmJoint.BASE, 0.0) in dummy.calls
-    assert dummy.open_can_calls == [True]
+    assert [
+        call for call in dummy.calls if call[0] == "enable_for"] == [
+        ("enable_for", motor_idx, True) for motor_idx in JOINT_MESSAGE_IDS]
+    assert dummy.open_can_calls == []
+
+
+def test_enable_reassert_holds_without_0x1f_when_feedback_is_stale():
+    """No fresh 0x607A guard means no 0x1F: hold on 0x0F instead."""
+    dummy = _Dummy()
+    dummy.arm_enabled = True
+    # The dummy starts with NaN angles and no ticks, so every guard is
+    # skipped.
+
+    ArmHardwareNode._ArmHardwareNode__on_arm_enable_received(
+        dummy, Bool(data=True))
+
+    assert not any(call[0] == "pp_target" for call in dummy.calls)
+    assert not any(call[0] == "enable_for" for call in dummy.calls)
+    assert [
+        call for call in dummy.calls if call[0] == "controlword_for"] == [
+        ("controlword_for", motor_idx, 0x0F)
+        for motor_idx in JOINT_MESSAGE_IDS]
+    assert dummy.open_can_calls == []
 
 
 def test_start_ip_enable_clears_the_cached_mode():

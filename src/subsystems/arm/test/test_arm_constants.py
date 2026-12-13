@@ -113,8 +113,11 @@ def test_control_rates_come_from_one_source():
 
 
 def test_open_can_joints_use_ip_mode_at_the_control_rate():
-    """The OpenCAN drives interpolate over exactly one control period."""
+    """The OpenCAN drives interpolate over slightly more than one period."""
     assert MOTOR_PROFILE_MODE == 7  # CiA 402 Interpolated Position
     period = (MOTOR_INTERPOLATION_TIME_VALUE
               * 10.0 ** MOTOR_INTERPOLATION_TIME_EXPONENT)
-    assert period == pytest.approx(DT)
+    # The stream runs every DT, but the drive's period must be larger so a
+    # jittery or dropped frame cannot empty the interpolation buffer.
+    assert period == pytest.approx(1.25 * DT)
+    assert period > DT

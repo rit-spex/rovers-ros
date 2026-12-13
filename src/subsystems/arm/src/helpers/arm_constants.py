@@ -799,8 +799,10 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # at 25 Hz without the drive snapping to each individual target step.
 MOTOR_PROFILE_MODE = 7  # 0x6060: 7 = Interpolated Position (IP)
 # 0x60C2 interpolation time period = value * 10**exponent seconds.
-# 4 * 10^-2 = 40 ms, matching the 25 Hz control period.
-MOTOR_INTERPOLATION_TIME_VALUE = 4
+# 5 * 10^-2 = 50 ms, one 40 ms control period plus margin.  The stream still
+# writes 0x60C1 every control cycle, so the drive keeps one point buffered
+# ahead instead of running dry on timer jitter or a dropped frame.
+MOTOR_INTERPOLATION_TIME_VALUE = 5
 MOTOR_INTERPOLATION_TIME_EXPONENT = -2
 # Profile acceleration/deceleration and the hard ceilings are retained for
 # drives that still apply them, but IP mode's interpolation time owns the

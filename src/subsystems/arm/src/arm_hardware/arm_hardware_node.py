@@ -47,9 +47,6 @@ from std_msgs.msg import Bool, Float32, UInt8MultiArray
 
 from .open_can_handler import OpenCanHandler
 
-# Velocity feedback is a slow diagnostic poll; request it once a second.
-VELOCITY_POLL_CYCLES = max(1, int(round(1.0 / DT)))
-
 # While the arm is disabled or E-stopped the drive is still expected to hold
 # its measured pose.  Re-assert that hold and the enable controlword at this
 # period so one dropped SDO frame, or a drive that times out its controlword,
@@ -104,7 +101,6 @@ class ArmHardwareNode(Node):
         # Torque is a hardware execution level owned by the action driver.
         # The hardware follows it and does not latch or time it out.
         self.__torque_enabled = True
-        self.__velocity_poll_counter = 0
         self.__current_poll_counter = 0
         # False until the IP mode and measured-pose preload have been
         # applied.  The hold refresh uses 0x0F (no interpolation) until then
@@ -632,9 +628,18 @@ class ArmHardwareNode(Node):
             # leave the motors latched off.  Refresh the 0x607A guard first:
             # if a drive reset to Profile Position mid-run, the 0x1F bit 4
             # must mean "hold here", not "go to the power-on zero target".
-            if self.__torque_enabled:
-                self.__preload_pp_targets()
-            self.__open_can.set_enabled(self.__torque_enabled)
+            if not self.__torque_enabled:
+                self.__open_can.set_enabled(False)
+                return
+            preloaded = self.__preload_pp_targets()
+            for motor_idx in JOINT_MESSAGE_IDS:
+                if motor_idx in preloaded:
+                    self.__open_can.set_enabled_for(motor_idx, True)
+                else:
+                    # No fresh measured tick, so there is no safe 0x607A
+                    # guard for this drive.  Hold it with interpolation
+                    # disabled rather than risk a PP "new setpoint" move.
+                    self.__open_can.set_controlword_for(motor_idx, 0x0F)
             return
 
         # Confirm mode 7 before 0x1F.  __maybe_start_enable also retries
@@ -767,11 +772,18 @@ class ArmHardwareNode(Node):
         mode confirmation was stale, controlword bit 4 there is a new
         set-point; a power-on 0x607A of zero would move the joint to tick 0.
         Writing the measured pose first makes that a zero-delta hold.
+
+        Returns the set of joints whose guard was written from fresh
+        feedback.  A joint without a fresh sample must not receive 0x1F
+        afterwards: bit 4 there would act on an unguarded 0x607A.
         """
+        preloaded = set()
         for motor_idx in JOINT_MESSAGE_IDS:
             ticks = self.__fresh_open_can_ticks(motor_idx)
             if ticks is not None:
                 self.__open_can.set_target_position_ticks(motor_idx, ticks)
+                preloaded.add(motor_idx)
+        return preloaded
 
     def __maybe_start_enable(self):
         """Start the IP enable sequence when all preconditions hold.
@@ -1293,9 +1305,11 @@ class ArmHardwareNode(Node):
 
         This runs even while the arm is disabled so measured angles stay
         available to the controller.  Position and torque are the control
-        signals and run every cycle.  Current, velocity, and health are
-        slower diagnostic polls, staggered so they do not all request a
-        burst on the same tick.
+        signals and run every cycle.  Current and health are slower
+        diagnostic polls, staggered so they do not all request a burst on
+        the same tick.  Velocity is not polled: no node consumes the
+        ``/ARM/JOINT/CURRENT_VELOCITY_*`` topics, and the once-per-second
+        0x606C request was the only 1 Hz CAN traffic while disarmed.
         """
         self.__open_can.request_positions()
         # Torque is the co-bot control signal, so poll every cycle.
@@ -1304,11 +1318,6 @@ class ArmHardwareNode(Node):
             (self.__current_poll_counter + 1) % CURRENT_POLL_CYCLES)
         if self.__current_poll_counter == 0:
             self.__open_can.request_current()
-
-        self.__velocity_poll_counter = (
-            (self.__velocity_poll_counter + 1) % VELOCITY_POLL_CYCLES)
-        if self.__velocity_poll_counter == 0:
-            self.__open_can.request_velocity()
 
         self.__health_poll_counter = (
             (self.__health_poll_counter + 1) % HEALTH_POLL_CYCLES)
