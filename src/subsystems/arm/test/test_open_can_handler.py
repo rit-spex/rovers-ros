@@ -170,6 +170,38 @@ def test_set_controlword_for_writes_the_raw_value():
     assert _payload(message) == [0x86, 0x00, 0x00, 0x00]
 
 
+def test_request_profile_diagnostics_asks_for_mode_and_modes_bitmask():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.request_profile_diagnostics()
+
+    assert len(node.published) == 2 * len(JOINT_MESSAGE_IDS)
+    indices = {
+        message.signals["OPCODE_LSB"].value
+        | (message.signals["OPCODE_MSB"].value << 8)
+        for message in node.published
+    }
+    assert indices == {0x6061, 0x6502}
+
+
+def test_decode_supported_modes_reads_the_bitmask():
+    handler = OpenCanHandler(_Node())
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_2,
+        0x6502,
+        0b0100_0111,
+        2,
+    )
+    assert handler.decode_supported_modes(message) == 0b0100_0111
+
+
+def test_describe_supported_modes_lists_the_advertised_modes():
+    text = OPEN_CAN.describe_supported_modes(0b0100_0111)
+    assert "Profile Position" in text
+    assert "Interpolated Position" in text
+    assert "Torque" not in text
+
+
 def test_request_object_can_read_a_vendor_subindex():
     node = _Node()
     handler = OpenCanHandler(node)

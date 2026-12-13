@@ -67,6 +67,7 @@ class _ObjectIndex(IntEnum):
     PROFILE_DECELERATION = 0x6084
     MAX_ACCELERATION = 0x60C5
     MAX_DECELERATION = 0x60C6
+    SUPPORTED_DRIVE_MODES = 0x6502
 
     @property
     def lsb(self) -> int:
@@ -156,6 +157,26 @@ class OPEN_CAN:
     def index_bytes(object_index: int) -> tuple[int, int]:
         """Return ``(lsb, msb)`` for a CANopen object index."""
         return int(object_index) & 0xFF, (int(object_index) >> 8) & 0xFF
+
+    # CiA 402 supported-drive-modes bit positions (object 0x6502).
+    DRIVE_MODES = {
+        0: "Profile Position",
+        1: "Velocity",
+        2: "Profile Velocity",
+        3: "Torque",
+        5: "Homing",
+        6: "Interpolated Position",
+        7: "Cyclic Synchronous Position",
+    }
+
+    @staticmethod
+    def describe_supported_modes(bitmask: int) -> str:
+        """Return the drive modes advertised in a 0x6502 bitmask."""
+        names = [
+            name for bit, name in OPEN_CAN.DRIVE_MODES.items()
+            if int(bitmask) & (1 << bit)
+        ]
+        return ", ".join(names) or "none"
 
     # Default object index for each high-level operation.
     COMMAND_OBJECT = {
@@ -647,6 +668,18 @@ class OpenCanHandler:
         """
         self._request_signal(OPEN_CAN.ID.READ_MODES, motor_idx)
 
+    def request_profile_diagnostics(self) -> None:
+        """Request the actual mode and supported-mode bitmask from every motor.
+
+        This is the one-shot read-back after an enable edge.  It does not
+        gate motion; it makes a drive that did not accept the configured
+        Profile Position mode visible in the log.
+        """
+        for motor_idx in JOINT_MESSAGE_IDS:
+            self.request_modes(motor_idx)
+            self.request_object(
+                motor_idx, _ObjectIndex.SUPPORTED_DRIVE_MODES)
+
     def request_object(
         self, motor_idx: ArmJoint, object_index: int, subindex: int = 0
     ) -> bool:
@@ -758,6 +791,16 @@ class OpenCanHandler:
     def decode_modes(self, can_message: Message) -> int | None:
         """Return the modes-of-operation display (0x6061)."""
         return self.decode(OPEN_CAN.ID.READ_MODES, can_message)
+
+    def decode_supported_modes(self, can_message: Message) -> int | None:
+        """Return the supported drive modes bitmask (0x6502)."""
+        return self.decode_raw(
+            can_message, _ObjectIndex.SUPPORTED_DRIVE_MODES, signed=False)
+
+    @staticmethod
+    def describe_supported_modes(bitmask: int) -> str:
+        """Return the drive modes advertised in a 0x6502 bitmask."""
+        return OPEN_CAN.describe_supported_modes(bitmask)
 
     def decode_raw(
         self, can_message: Message, object_index: int,

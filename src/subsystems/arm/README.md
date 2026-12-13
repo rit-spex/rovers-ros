@@ -252,6 +252,9 @@ Safety behaviour:
 - Statusword and error code are polled every 10 cycles. A drive that trips
   its fault bit is logged and listed on `/ARM/STATE/DRIVE_FAULT`. This is
   observational only: it neither disarms the arm nor gates `/ARM/READY`.
+- After each enable edge the node reads back the actual mode (0x6061) and the
+  supported-mode bitmask (0x6502), so a drive that ignored Profile Position
+  is logged instead of silently missing its targets.
 - `/ARM/HARDWARE/FAULT_RESET` runs the CiA 402 shutdown / reset-edge /
   shutdown handshake with paced settle, pulse, and confirm waits, retrying a
   few times. It is refused while the arm is enabled, torque is off, or the

@@ -16,7 +16,8 @@ from helpers.arm_constants import (
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
-    JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS, PRIMARY_ARM_JOINTS,
+    JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS, MOTOR_PROFILE_MODE,
+    PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC, TORQUE_TOPICS,
     hardware_angle_limits,
@@ -73,6 +74,11 @@ FAULT_RESET_PULSE_SEC = 0.5
 FAULT_RESET_CONFIRM_SEC = 0.5
 FAULT_RESET_ATTEMPTS = 3
 
+# Give the one-time enable read-back a few cycles to reach the drive before
+# requesting 0x6061/0x6502 for the log.  It is diagnostic only; it does not
+# gate motion or retry.
+PROFILE_DIAG_DELAY_CYCLES = 3
+
 
 class ArmHardwareNode(Node):
     """Bridge the arm ROS topics to the motor backends over CAN."""
@@ -113,6 +119,11 @@ class ArmHardwareNode(Node):
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
         self.__motors_error_code = {
             motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        # Actual 0x6061 mode per drive, and the one-shot read-back countdown
+        # that runs after an enable edge.
+        self.__motors_mode = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self.__profile_diag_countdown = -1
         # Explicit fault-reset sequence state.  -1 = idle; 0..3 are the paced
         # CiA 402 shutdown / reset-edge / shutdown / confirm phases.
         self.__fault_reset_step = -1
@@ -576,6 +587,9 @@ class ArmHardwareNode(Node):
             # the controlword goes out.  The drive's internal trajectory
             # generator then clamps the velocity ramp between target updates.
             self.__open_can.configure_profiles()
+            # Read the mode back a few cycles after the enable write so a
+            # drive that ignored mode 1 shows up in the log.
+            self.__profile_diag_countdown = PROFILE_DIAG_DELAY_CYCLES
             self.get_logger().info("Arm enabled")
         self.__open_can.set_enabled(self.__torque_enabled)
 
@@ -710,6 +724,36 @@ class ArmHardwareNode(Node):
             self.get_logger().info(f"{motor_idx.name} drive fault cleared")
         self.__publish_fault_state()
         return True
+
+    def __handle_profile_diagnostic(self, motor_idx, can_message) -> bool:
+        """Log the actual mode and supported-mode read-back.
+
+        The hardware enables Profile Position (mode 1).  A drive that reports
+        a different mode is not following its 0x607A targets, so log the
+        change rather than silently accepting it.  This is diagnostic only.
+        """
+        mode = self.__open_can.decode_modes(can_message)
+        if mode is not None:
+            previous = self.__motors_mode.get(motor_idx)
+            self.__motors_mode[motor_idx] = mode
+            if mode != previous:
+                if mode == MOTOR_PROFILE_MODE:
+                    self.get_logger().info(
+                        f"{motor_idx.name} mode {mode} confirmed")
+                else:
+                    self.get_logger().warning(
+                        f"{motor_idx.name} mode {mode}, expected "
+                        f"{MOTOR_PROFILE_MODE}")
+            return True
+
+        supported = self.__open_can.decode_supported_modes(can_message)
+        if supported is not None:
+            self.get_logger().info(
+                f"{motor_idx.name} supported drive modes: "
+                f"0x{supported:02X} "
+                f"({self.__open_can.describe_supported_modes(supported)})")
+            return True
+        return False
 
     def __fault_reset_callback(self, msg: Bool):
         """Start one explicit CiA 402 fault-reset sequence on a `true` edge."""
@@ -880,6 +924,8 @@ class ArmHardwareNode(Node):
                     return
                 if self.__handle_drive_health(motor_idx, can_message):
                     return
+                if self.__handle_profile_diagnostic(motor_idx, can_message):
+                    return
                 velocity = self.__open_can.decode_velocity(
                     motor_idx, can_message)
                 if velocity is not None:
@@ -932,6 +978,11 @@ class ArmHardwareNode(Node):
             self.__open_can.request_health()
         if self.__fault_reset_step >= 0:
             self.__advance_fault_reset()
+        if self.__profile_diag_countdown > 0:
+            self.__profile_diag_countdown -= 1
+        elif self.__profile_diag_countdown == 0:
+            self.__profile_diag_countdown = -1
+            self.__open_can.request_profile_diagnostics()
 
         self.__feedback_refresh_counter = (
             (self.__feedback_refresh_counter + 1) % FEEDBACK_REFRESH_CYCLES)

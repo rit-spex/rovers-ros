@@ -51,6 +51,7 @@ class _Dummy:
         self._ArmHardwareNode__torque_state_publisher = _Publisher()
         self._ArmHardwareNode__open_can = self
         self._ArmHardwareNode__fault_reset_step = -1
+        self._ArmHardwareNode__profile_diag_countdown = -1
         self._ArmHardwareNode__motors_target_angles = [
             float("nan")] * len(ArmJoint)
         self._ArmHardwareNode__motors_actual_angles = [
@@ -353,7 +354,13 @@ def _telemetry_dummy():
         motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__motors_error_code = {
         motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__motors_mode = {
+        motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__fault_publisher = _Publisher()
+    dummy._ArmHardwareNode__handle_profile_diagnostic = (
+        lambda motor_idx, can_message:
+        ArmHardwareNode._ArmHardwareNode__handle_profile_diagnostic(
+            dummy, motor_idx, can_message))
     dummy._ArmHardwareNode__handle_drive_health = (
         lambda motor_idx, can_message:
         ArmHardwareNode._ArmHardwareNode__handle_drive_health(
@@ -481,6 +488,53 @@ def test_error_code_is_tracked_for_a_faulted_drive():
     assert dummy._ArmHardwareNode__motors_error_code[
         ArmJoint.BASE] == 0x2310
     assert any("0x2310" in message for message in dummy.logger.messages)
+
+
+def test_profile_mode_read_back_logs_confirmation():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_1,
+        OPEN_CAN.OBJECT.MODES_DISPLAY,
+        1,
+        1,
+    )
+
+    _deliver(dummy, message)
+
+    assert dummy._ArmHardwareNode__motors_mode[ArmJoint.BASE] == 1
+    assert any(
+        "mode 1 confirmed" in text for text in dummy.logger.messages)
+
+
+def test_profile_mode_read_back_warns_on_a_wrong_mode():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_1,
+        OPEN_CAN.OBJECT.MODES_DISPLAY,
+        2,
+        1,
+    )
+
+    _deliver(dummy, message)
+
+    assert dummy._ArmHardwareNode__motors_mode[ArmJoint.BASE] == 2
+    assert any(
+        "expected 1" in text for text in dummy.logger.messages)
+
+
+def test_supported_drive_modes_are_logged():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_2,
+        0x6502,
+        0b0100_0111,
+        2,
+    )
+
+    _deliver(dummy, message)
+
+    assert any(
+        "supported drive modes" in text for text in dummy.logger.messages)
 
 
 class _PollingOpenCan:
