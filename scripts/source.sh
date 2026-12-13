@@ -681,7 +681,12 @@ if [ "$_source_run" = "1" ]; then
         fi
         if [ "$_source_can_launch" = "1" ]; then
             echo "[+] Launching main..."
-            ros2 launch main main_launch.xml
+            # Run from the workspace root, matching autoboot.sh.  Several
+            # helpers (notably can_comms' can0 reset) still use paths relative
+            # to the workspace when invoked indirectly.
+            if ! (cd "$_ws_dir" && ros2 launch main main_launch.xml); then
+                echo "[!] Manual stack exited with an error." >&2
+            fi
             if [ "$_source_stopped_autoboot" = "1" ]; then
                 echo "[+] Manual stack exited. Autoboot is still enabled and"
                 echo "    will start on the next boot. Restart it now with:"

@@ -1,4 +1,6 @@
-import os
+import subprocess
+from pathlib import Path
+
 import can
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -14,6 +16,7 @@ from constants.CAN_constants import (
     TEENSY_ESTOP_TOPIC,
 )
 from constants.can_encoding import TeensyCommunication
+from constants.status_codes import describe_can_error
 
 import rclpy.publisher
 import rclpy.subscription
@@ -40,7 +43,10 @@ class CAN(Node):
         super().__init__("CAN_node")
         self.__estop = False
         self.__error_count = 0
-        self.reset_network()
+        if not self.reset_network():
+            self.get_logger().error(
+                "Continuing with the current can0 configuration; verify the "
+                "interface before enabling motion")
 
         can.rc["interface"] = "socketcan"
         can.rc["bitrate"] = BIT_RATE
@@ -81,9 +87,27 @@ class CAN(Node):
             qos_profile=10,
         )
 
-    def reset_network(self):
+    def reset_network(self) -> bool:
+        """
+        Configure can0 at the rover bitrate and report the result.
+
+        The reset script lives beside this module, not at a fixed relative
+        path from the process working directory.  A manual launch from any
+        other directory used to silently skip the reset, leaving a bus-off or
+        misconfigured can0 in place after an autoboot override.
+        """
         self.get_logger().info("resetting the can network...")
-        os.system("./src/communications/can_comms/can_comms/reset_can.zsh")
+        script = Path(__file__).resolve().parent / "reset_can.zsh"
+        if not script.is_file():
+            self.get_logger().error(
+                f"CAN reset script not found: {script}")
+            return False
+        result = subprocess.run(["/bin/sh", str(script)], check=False)
+        if result.returncode != 0:
+            self.get_logger().error(
+                "CAN reset failed; can0 may be down or misconfigured")
+            return False
+        return True
 
     def __on_estop_received(self, msg: Bool):
         # /ESTOP is level-triggered. Latch outbound commands while active,
@@ -113,8 +137,9 @@ class CAN(Node):
 
     def __on_can_error(self, msg: Can):
         self.__error_count += 1
-        self.get_logger().info(
-            f"CAN error received: 0x{msg.id:03x} "
+        self.get_logger().warning(
+            f"CAN error 0x{msg.id:03x}: "
+            f"{describe_can_error(msg.id, msg.buf)} "
             f"({self.__error_count}/{ERROR_THRESHOLD})"
         )
         if self.__error_count >= ERROR_THRESHOLD:
@@ -122,11 +147,15 @@ class CAN(Node):
                 f"CAN error threshold reached ({self.__error_count} errors), "
                 "resetting the CAN network"
             )
-            self.reset_network()
+            if not self.reset_network():
+                self.get_logger().error(
+                    "CAN reset failed; continued errors may be because can0 "
+                    "is down or still in bus-off")
             self.__error_count = 0
 
     def __send_safe_stop(self, include_estop: bool = True):
-        """Send the transport-owned safe defaults on /ESTOP or shutdown.
+        """
+        Send the transport-owned safe defaults on /ESTOP or shutdown.
 
         The OpenCAN arm drives are deliberately absent: the arm hardware
         node owns their hold/disable behavior in its own E-stop callback and
@@ -232,7 +261,8 @@ class JETSON_LISTENER(can.Listener):
         return buf
 
     def on_error(self, exc: Exception) -> bool:
-        """Keep the notifier alive when the interface briefly goes down.
+        """
+        Keep the notifier alive when the interface briefly goes down.
 
         Resetting can0 makes ``recv`` raise ``CanOperationError``.  Returning
         True tells python-can the error was handled so the reader thread keeps
@@ -270,8 +300,10 @@ class JETSON_LISTENER(can.Listener):
                 id=msg.arbitration_id,
                 buf=self.__buffer(msg),
             )
+            message_name = TEENSY_CAN_MESSAGES[
+                CAN_MESSAGE_IDS(msg.arbitration_id)].name
             self.__node.get_logger().debug(
-                f"ID {msg.arbitration_id} ({TEENSY_CAN_MESSAGES[CAN_MESSAGE_IDS(msg.arbitration_id)].name}): {msg.data}"
+                f"ID {msg.arbitration_id} ({message_name}): {msg.data}"
             )
 
             self.__publishers[msg.arbitration_id].publish(ros_msg)

@@ -35,6 +35,7 @@ from constants.CAN_constants import (
 from constants.CAN_structs import Message
 from constants.can_encoding import TeensyCommunication
 from constants.can_frames import build_can_frame
+from constants.status_codes import describe_statusword
 from custom_interfaces.msg import Can
 
 import rclpy
@@ -1231,8 +1232,9 @@ class ArmHardwareNode(Node):
                         if error is not None else "")
                     self.get_logger().error(
                         f"{motor_idx.name} drive fault (statusword "
-                        f"0x{status:04X}{error_text}); 0x60C1 targets are "
-                        f"ignored until it is reset")
+                        f"0x{status:04X}: {describe_statusword(status)}"
+                        f"{error_text}); 0x60C1 targets are ignored until "
+                        f"it is reset")
                     self.__disable_after_fault()
                 else:
                     self.get_logger().info(
