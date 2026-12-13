@@ -244,6 +244,14 @@ Safety behaviour:
   the drive enable controlword are re-asserted every 200 ms. One dropped SDO
   frame, or a drive that times out a quiet controlword, cannot let the arm
   sag under gravity.
+- OpenCAN holds write the raw 0x6064 encoder tick, so a past-180-degree or
+  multi-turn position holds exactly where it is instead of being clipped by
+  the radian target envelope. A joint without a fresh sample is never held
+  from a stale tick.
+- Enabling preloads each OpenCAN joint's measured tick into 0x607A before
+  the enable controlword, so a power-cycled drive cannot latch a stale
+  target (typically tick 0) and jump. The arm refuses to enable until every
+  OpenCAN joint reports a fresh position.
 - Measured angles keep flowing while the arm is disabled so a planner can
   initialize, and each joint is refreshed periodically for late subscribers.
 - Torque is polled every control cycle because the co-bot uses it as its

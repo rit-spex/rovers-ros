@@ -388,6 +388,37 @@ class OpenCanHandler:
         """
         self.send_angle(motor_idx, angle)
 
+    def _send_position_ticks(
+        self, motor_idx: ArmJoint, ticks: int
+    ) -> None:
+        """Write a raw encoder tick value to the target position (0x607A)."""
+        message_id = self._get_message_id(motor_idx)
+        if message_id is None:
+            return
+        self._send_command(
+            message_id, int(ticks), OPEN_CAN.ID.SET_POSITION)
+
+    def set_target_position_ticks(
+        self, motor_idx: ArmJoint, ticks: int
+    ) -> None:
+        """Write a raw 0x6064 tick value to 0x607A without conversion.
+
+        Used for the enable preload: a Profile Position drive latches
+        whatever 0x607A holds when the enable controlword arrives, so
+        writing the measured tick first makes that a zero-delta hold instead
+        of a jump to a power-on zero.
+        """
+        self._send_position_ticks(motor_idx, ticks)
+
+    def hold_ticks(self, motor_idx: ArmJoint, ticks: int) -> None:
+        """Write the raw measured tick as this joint's hold target.
+
+        Every OpenCAN joint currently runs Profile Position, so the hold
+        target is 0x607A.  Keeping the name separate leaves room for the
+        Interpolated Position stream (0x60C1) without changing callers.
+        """
+        self.set_target_position_ticks(motor_idx, ticks)
+
     def set_profile_velocity(
         self, motor_idx: ArmJoint, velocity: int
     ) -> None:
@@ -742,6 +773,20 @@ class OpenCanHandler:
         if ticks is None:
             return None
         return self._ticks_to_radians(motor_idx, ticks)
+
+    def decode_position(
+        self, motor_idx: ArmJoint, can_message: Message
+    ) -> tuple[int, float] | None:
+        """Return ``(ticks, radians)`` from a 0x6064 response, else None.
+
+        Keeping the raw tick lets the hold and enable-preload paths write the
+        exact reported position without a radian round-trip or the
+        single-turn target clamp.
+        """
+        ticks = self.decode(OPEN_CAN.ID.READ_POSITION, can_message)
+        if ticks is None:
+            return None
+        return ticks, self._ticks_to_radians(motor_idx, ticks)
 
     def decode_velocity(
         self, motor_idx: ArmJoint, can_message: Message

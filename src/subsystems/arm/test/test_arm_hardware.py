@@ -1,5 +1,7 @@
 """Tests for the arm hardware node: enable latches and feedback refresh."""
 
+import time
+
 import pytest
 from std_msgs.msg import Bool
 
@@ -8,7 +10,8 @@ from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
 from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
 from constants.can_encoding import TeensyCommunication
 from constants.can_frames import build_can_frame
-from helpers.arm_constants import ArmJoint, PRIMARY_ARM_JOINTS
+from helpers.arm_constants import (
+    ArmJoint, JOINT_MESSAGE_IDS, PRIMARY_ARM_JOINTS)
 
 
 class _Logger:
@@ -52,6 +55,7 @@ class _Dummy:
         self._ArmHardwareNode__open_can = self
         self._ArmHardwareNode__fault_reset_step = -1
         self._ArmHardwareNode__profile_diag_countdown = -1
+        self._ArmHardwareNode__preload_wait_logged = False
         self._ArmHardwareNode__motors_target_angles = [
             float("nan")] * len(ArmJoint)
         self._ArmHardwareNode__motors_actual_angles = [
@@ -356,7 +360,19 @@ def _telemetry_dummy():
         motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
     dummy._ArmHardwareNode__motors_mode = {
         motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__motors_actual_ticks = {
+        motor_idx: None for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__motors_feedback_at = {
+        motor_idx: 0.0 for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__stale_hold_logged = set()
     dummy._ArmHardwareNode__fault_publisher = _Publisher()
+    dummy._ArmHardwareNode__fresh_open_can_ticks = (
+        lambda motor_idx:
+        ArmHardwareNode._ArmHardwareNode__fresh_open_can_ticks(
+            dummy, motor_idx))
+    dummy._ArmHardwareNode__preload_open_can_targets = (
+        lambda: ArmHardwareNode._ArmHardwareNode__preload_open_can_targets(
+            dummy))
     dummy._ArmHardwareNode__handle_profile_diagnostic = (
         lambda motor_idx, can_message:
         ArmHardwareNode._ArmHardwareNode__handle_profile_diagnostic(
@@ -535,6 +551,149 @@ def test_supported_drive_modes_are_logged():
 
     assert any(
         "supported drive modes" in text for text in dummy.logger.messages)
+
+
+# ---------------------------------------------------------------------------
+# Measured-tick hold and enable preload
+# ---------------------------------------------------------------------------
+
+def _frame_index(frame):
+    return (
+        frame.signals["OPCODE_LSB"].value
+        | (frame.signals["OPCODE_MSB"].value << 8))
+
+
+def _frame_value(frame):
+    value = (
+        frame.signals["DATA1"].value
+        | (frame.signals["DATA2"].value << 8)
+        | (frame.signals["DATA3"].value << 16)
+        | (frame.signals["DATA4"].value << 24))
+    if value & 0x8000_0000:
+        value -= 0x1_0000_0000
+    return value
+
+
+def _target_frames(dummy):
+    """Return the (message id, ticks) of every 0x607A write."""
+    return [
+        (frame.id, _frame_value(frame))
+        for frame in dummy.published if _frame_index(frame) == 0x607A]
+
+
+def _controlword_positions(dummy):
+    return [
+        index for index, frame in enumerate(dummy.published)
+        if _frame_index(frame) == 0x6040]
+
+
+def _fresh_dummy_with_ticks(ticks=100):
+    """Build a dummy where every OpenCAN joint has a fresh position."""
+    dummy = _telemetry_dummy()
+    angles = [float("nan")] * len(ArmJoint)
+    for motor_idx in PRIMARY_ARM_JOINTS:
+        angles[motor_idx] = 0.0
+        dummy._ArmHardwareNode__motors_actual_ticks[motor_idx] = ticks
+        dummy._ArmHardwareNode__motors_feedback_at[motor_idx] = (
+            time.monotonic())
+    dummy._ArmHardwareNode__motors_actual_angles = angles
+    return dummy
+
+
+def test_position_response_stores_the_raw_tick():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_4,
+        OPEN_CAN.OBJECT.POSITION_ACTUAL,
+        12345,
+        4,
+    )
+
+    _deliver(dummy, message)
+
+    assert dummy._ArmHardwareNode__motors_actual_ticks[
+        ArmJoint.BASE] == 12345
+    assert dummy._ArmHardwareNode__motors_feedback_at[ArmJoint.BASE] > 0.0
+    assert dummy._ArmHardwareNode__angle_publishers[
+        ArmJoint.BASE].values != []
+
+
+def test_fresh_open_can_ticks_reject_a_stale_sample():
+    dummy = _fresh_dummy_with_ticks(ticks=999)
+    dummy._ArmHardwareNode__motors_feedback_at[ArmJoint.BASE] = (
+        time.monotonic() - 10.0)
+
+    stale = ArmHardwareNode._ArmHardwareNode__fresh_open_can_ticks(
+        dummy, ArmJoint.BASE)
+    assert stale is None
+    assert ArmHardwareNode._ArmHardwareNode__fresh_open_can_ticks(
+        dummy, ArmJoint.SHOULDER) == 999
+
+
+def test_hold_writes_the_raw_tick_to_the_target_position():
+    dummy = _fresh_dummy_with_ticks(ticks=4567)
+
+    ArmHardwareNode._ArmHardwareNode__target_measured_positions(dummy)
+
+    frames = _target_frames(dummy)
+    assert {frame_id for frame_id, _ in frames} == {
+        JOINT_MESSAGE_IDS[motor_idx] for motor_idx in PRIMARY_ARM_JOINTS}
+    assert {ticks for _, ticks in frames} == {4567}
+
+
+def test_hold_skips_a_drive_without_fresh_feedback():
+    dummy = _fresh_dummy_with_ticks(ticks=100)
+    dummy._ArmHardwareNode__motors_feedback_at[ArmJoint.BASE] = (
+        time.monotonic() - 10.0)
+
+    ArmHardwareNode._ArmHardwareNode__target_measured_positions(dummy)
+
+    ids = {frame_id for frame_id, _ in _target_frames(dummy)}
+    assert JOINT_MESSAGE_IDS[ArmJoint.BASE] not in ids
+    assert any(
+        "no fresh position" in text for text in dummy.logger.messages)
+
+
+def _enable_dummy():
+    """Build a dummy that can run the real enable edge."""
+    dummy = _fresh_dummy_with_ticks(ticks=777)
+    dummy._ArmHardwareNode__open_can = OpenCanHandler(dummy)
+    dummy.arm_enabled = False
+    dummy.request_position = lambda: None
+    return dummy
+
+
+def test_enable_preloads_the_measured_tick_before_the_controlword():
+    dummy = _enable_dummy()
+
+    ArmHardwareNode._ArmHardwareNode__on_arm_enable_received(
+        dummy, Bool(data=True))
+
+    assert dummy.arm_enabled is True
+    targets = _target_frames(dummy)
+    assert {ticks for _, ticks in targets} == {777}
+    target_positions = [
+        index for index, frame in enumerate(dummy.published)
+        if _frame_index(frame) == 0x607A]
+    controlwords = _controlword_positions(dummy)
+    assert target_positions and controlwords
+    # Every 0x607A preload must reach the drive before the enable write.
+    assert max(target_positions) < min(controlwords)
+    enable_frame = dummy.published[min(controlwords)]
+    assert _frame_value(enable_frame) == 0x2F
+
+
+def test_enable_is_deferred_until_every_joint_is_fresh():
+    dummy = _enable_dummy()
+    dummy._ArmHardwareNode__motors_feedback_at[ArmJoint.ELBOW] = 0.0
+
+    ArmHardwareNode._ArmHardwareNode__on_arm_enable_received(
+        dummy, Bool(data=True))
+
+    assert dummy.arm_enabled is False
+    assert _controlword_positions(dummy) == []
+    assert any(
+        "enable deferred" in text for text in dummy.logger.messages)
 
 
 class _PollingOpenCan:

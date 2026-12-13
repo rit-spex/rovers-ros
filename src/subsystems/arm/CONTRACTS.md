@@ -421,6 +421,11 @@ final defense-in-depth layer, not a policy owner.
 - MUST run the explicit `/ARM/HARDWARE/FAULT_RESET` sequence only while the
   arm is disabled, torque is enabled, and E-stop is clear, and MUST only
   target drives that are currently reporting a fault.
+- MUST preload each OpenCAN drive's fresh measured position into 0x607A
+  before asserting its enable controlword, and MUST NOT enable a drive
+  without a fresh position sample.
+- MUST hold an OpenCAN joint at its measured encoder tick rather than a
+  rounded or clamped joint angle.
 - MUST reject non-finite targets.
 - MUST enforce its final hardware envelope. A target outside the envelope is
   dropped or clamped with an error, never silently passed through.

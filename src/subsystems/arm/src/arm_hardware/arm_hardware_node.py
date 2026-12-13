@@ -7,6 +7,7 @@ a stop.  It never publishes command ownership or limit policy.
 """
 
 import math
+import time
 
 from helpers.arm_constants import (
     ArmJoint,
@@ -15,7 +16,7 @@ from helpers.arm_constants import (
     ARM_FAULT_RESET_TOPIC,
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
     CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
-    ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
+    ESTOP_TOPIC, FEEDBACK_TIMEOUT_SEC, FIRE_SOLENOID_TOPIC,
     JOINT_MESSAGE_IDS, MOTOR_CURRENT_TOPICS, MOTOR_PROFILE_MODE,
     PRIMARY_ARM_JOINTS,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
@@ -133,6 +134,15 @@ class ArmHardwareNode(Node):
         self.__fault_reset_attempts = 0
         self.__motors_target_angles = [float("nan")] * len(ArmJoint)
         self.__motors_actual_angles = [float("nan")] * len(ArmJoint)
+        # Raw 0x6064 tick and receive time per OpenCAN joint.  The hold and
+        # enable preload use these so the drive gets the exact reported
+        # position, and stale samples are never preloaded after a power cycle.
+        self.__motors_actual_ticks = {
+            motor_idx: None for motor_idx in JOINT_MESSAGE_IDS}
+        self.__motors_feedback_at = {
+            motor_idx: 0.0 for motor_idx in JOINT_MESSAGE_IDS}
+        self.__preload_wait_logged = False
+        self.__stale_hold_logged = set()
 
         self.__can_publishers = {}
 
@@ -578,6 +588,19 @@ class ArmHardwareNode(Node):
         # the enable/speed frames each time so a frame dropped during an
         # E-STOP cannot leave the motors latched off.
         if not self.arm_enabled:
+            # A Profile Position drive latches whatever 0x607A holds when
+            # the enable controlword arrives.  Preload the fresh measured
+            # tick first so a power-cycled drive cannot jump to tick 0.
+            # Refuse to arm a joint without fresh feedback; the master
+            # republishes the enable level, so this retries.
+            if not self.__preload_open_can_targets():
+                if not self.__preload_wait_logged:
+                    self.__preload_wait_logged = True
+                    self.get_logger().warning(
+                        "Arm enable deferred until every OpenCAN joint "
+                        "reports a fresh position")
+                return
+            self.__preload_wait_logged = False
             self.arm_enabled = True
             # Pull a fresh position sample before the first post-enable
             # command: while disabled the measured angles can be stale, and
@@ -638,12 +661,51 @@ class ArmHardwareNode(Node):
             self.__open_can.set_enabled(True)
         self.__target_measured_positions()
 
+    def __fresh_open_can_ticks(self, motor_idx: ArmJoint) -> int | None:
+        """Return fresh raw 0x6064 ticks for one OpenCAN joint, else None.
+
+        A cached tick is only safe to preload or hold while its position
+        sample is fresh.  After a drive power cycle the old tick can point
+        somewhere entirely different, so a stale value must never reach
+        0x607A.
+        """
+        if not math.isfinite(self.__motors_actual_angles[motor_idx]):
+            return None
+        received = self.__motors_feedback_at.get(motor_idx, 0.0)
+        if time.monotonic() - received > FEEDBACK_TIMEOUT_SEC:
+            return None
+        return self.__motors_actual_ticks.get(motor_idx)
+
+    def __preload_open_can_targets(self) -> bool:
+        """Write each measured tick to 0x607A before enabling the drives.
+
+        Profile Position latches the current 0x607A when the enable
+        controlword arrives.  After a drive power cycle that value can be
+        zero, so enabling without preloading would command a jump to tick 0;
+        writing the fresh measured tick first makes it a zero-delta hold.
+
+        Returns True only when every OpenCAN joint had a fresh sample.  The
+        caller must not enable otherwise: that joint would be armed against
+        an unguarded target.
+        """
+        ready = True
+        for motor_idx in JOINT_MESSAGE_IDS:
+            ticks = self.__fresh_open_can_ticks(motor_idx)
+            if ticks is None:
+                ready = False
+                continue
+            self.__motors_target_angles[motor_idx] = float("nan")
+            self.__open_can.set_target_position_ticks(motor_idx, ticks)
+        return ready
+
     def __target_measured_positions(self):
         """Send each measured position as the target.
 
         Used by the E-STOP and disable handlers to lock the current pose.
         Both backends bypass the safety limits node: the drive must hold its
         measured position even though the node is no longer accepting motion.
+        OpenCAN joints hold the raw 0x6064 tick, so a past-180-degree or
+        multi-turn position is not clipped by the radian target envelope.
         """
         for motor_idx in ArmJoint:
             if motor_idx == ArmJoint.WRIST_TWIST:
@@ -656,14 +718,25 @@ class ArmHardwareNode(Node):
                     self.__motors_target_angles[motor_idx] = float("nan")
                     self.__send_wrist_targets(bend=bend, twist=twist)
                 continue
+            if self.__open_can.handles(motor_idx):
+                ticks = self.__fresh_open_can_ticks(motor_idx)
+                if ticks is None:
+                    # Never hold a stale post-reset tick; leave the drive on
+                    # its last commanded target instead of teleporting it.
+                    if motor_idx not in self.__stale_hold_logged:
+                        self.__stale_hold_logged.add(motor_idx)
+                        self.get_logger().warning(
+                            f"{motor_idx.name}: no fresh position sample; "
+                            f"not holding a stale target")
+                    continue
+                self.__motors_target_angles[motor_idx] = float("nan")
+                self.__open_can.hold_ticks(motor_idx, ticks)
+                continue
             measured = self.__motors_actual_angles[motor_idx]
             if not math.isfinite(measured):
                 continue
-            self.__motors_target_angles[motor_idx] = float("nan")
-            if self.__open_can.handles(motor_idx):
-                self.__open_can.hold_position(
-                    motor_idx, float(measured))
-            elif motor_idx in STANDARD_CAN_ANGLE_SIGNALS:
+            if motor_idx in STANDARD_CAN_ANGLE_SIGNALS:
+                self.__motors_target_angles[motor_idx] = float("nan")
                 if self.__send_standard_angle(motor_idx, float(measured)):
                     self.__motors_target_angles[motor_idx] = float(measured)
 
@@ -911,8 +984,8 @@ class ArmHardwareNode(Node):
 
         # decode with the backend that owns the motor
         if self.__open_can.handles(motor_idx):
-            angle = self.__open_can.decode_angle(motor_idx, can_message)
-            if angle is None:
+            position = self.__open_can.decode_position(motor_idx, can_message)
+            if position is None:
                 # Not a position response.  Each decoder rejects frames
                 # whose object index does not match, so this dispatches on
                 # the object the drive answered.  Torque is first because it
@@ -937,6 +1010,10 @@ class ArmHardwareNode(Node):
                     self.__current_publishers[motor_idx].publish(
                         Float32(data=float(current)))
                 return
+            ticks, angle = position
+            self.__motors_actual_ticks[motor_idx] = ticks
+            self.__motors_feedback_at[motor_idx] = time.monotonic()
+            self.__stale_hold_logged.discard(motor_idx)
         else:
             angle = self.__decode_standard_angle(can_message)
         if angle is None:
