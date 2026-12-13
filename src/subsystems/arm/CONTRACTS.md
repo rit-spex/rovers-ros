@@ -424,6 +424,18 @@ final defense-in-depth layer, not a policy owner.
 - MUST preload each OpenCAN drive's fresh measured position into 0x607A
   before asserting its enable controlword, and MUST NOT enable a drive
   without a fresh position sample.
+- MUST confirm each drive's `0x6061` actual mode and, for every IP drive, its
+  `0x60C2` period before asserting that drive's enable controlword.
+- MUST run IP drives in mode 7 with the interpolated data record streamed
+  every control cycle, and Profile Position drives in mode 1 following
+  `0x607A`. A drive MUST NOT be sent an object that belongs to the other
+  mode.
+- MUST treat an armed drive leaving its configured mode as a fault: drop the
+  enable, hold every joint at its measured tick, and re-run the enable
+  sequence.
+- MUST publish `/ARM/STATE/HARDWARE_ARMED` true only after the enable
+  sequence confirmed every drive. This is diagnostic; the master MUST NOT
+  treat it as a motion precondition.
 - MUST hold an OpenCAN joint at its measured encoder tick rather than a
   rounded or clamped joint angle.
 - MUST reject non-finite targets.
@@ -584,6 +596,7 @@ updated together.
 | `/ARM/JOINT/TORQUE_*` | hardware, sim | co-bot, sniffer | Raw CiA 402 torque for base/shoulder/elbow |
 | `/ARM/JOINT/MOTOR_CURRENT_*` | hardware, sim | sniffer | Raw CiA 402 motor current for base/shoulder/elbow |
 | `/ARM/STATE/DRIVE_FAULT` | hardware | sniffer, diagnostics | OpenCAN drives with the CiA 402 fault bit set |
+| `/ARM/STATE/HARDWARE_ARMED` | hardware | sniffer, diagnostics | Enable sequence confirmed; not a motion precondition |
 | `/ARM/READY` | arm master | safety, action driver, end effector | Motion gate |
 | `/ARM/STATE/LIMIT_MODE` | arm master | action driver, planner | Active limit mode |
 | `/ARM/STATE/LOCKED_JOINTS` | arm master | action driver, planner | Effective lock indices |

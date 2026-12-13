@@ -196,8 +196,10 @@ The real-hardware CAN boundary. It receives joint targets and routes each one
 to the backend that owns that motor:
 
 - **OpenCAN** (base, shoulder, elbow) through `open_can_handler.py`, which
-  handles CiA 402 SDO frames, tick conversion, profile configuration,
-  enable/speed frames, and position reads.
+  handles CiA 402 SDO frames, tick conversion, mode configuration,
+  enable/speed frames, and position reads. The shoulder runs Interpolated
+  Position (mode 7) and streams `0x60C1`; base and elbow stay in Profile
+  Position (mode 1) and follow `0x607A`.
 - **Standard CAN** (wrist bend, wrist twist, gripper, solenoid) directly in
   the node using `MOVE_WRIST`, `MOVE_CLAW`, and `MOVE_SOLENOID`.
 
@@ -222,6 +224,7 @@ Outputs:
 | `/ARM/JOINT/TORQUE_*` | `std_msgs/Float32` | OpenCAN torque feedback, per-mille of rated torque |
 | `/ARM/JOINT/MOTOR_CURRENT_*` | `std_msgs/Float32` | OpenCAN motor current, per-mille of rated current |
 | `/ARM/STATE/DRIVE_FAULT` | `std_msgs/UInt8MultiArray` | OpenCAN joint indices whose statusword fault bit is set; diagnostics only, does not gate motion |
+| `/ARM/STATE/HARDWARE_ARMED` | `std_msgs/Bool` | True only after the enable sequence confirmed every drive; diagnostics only, the master does not gate readiness on it |
 | `/ARM/STATE/TORQUE_ENABLED` | `std_msgs/Bool` | Applied torque level; republished periodically for late subscribers |
 | `CAN/TX/ARM/*` | `custom_interfaces/Can` | Motor commands and OpenCAN requests |
 
@@ -260,9 +263,23 @@ Safety behaviour:
 - Statusword and error code are polled every 10 cycles. A drive that trips
   its fault bit is logged and listed on `/ARM/STATE/DRIVE_FAULT`. This is
   observational only: it neither disarms the arm nor gates `/ARM/READY`.
-- After each enable edge the node reads back the actual mode (0x6061) and the
-  supported-mode bitmask (0x6502), so a drive that ignored Profile Position
-  is logged instead of silently missing its targets.
+- Enabling is a paced sequence, not a single controlword write. The node
+  writes `0x0F` (operation enabled, interpolation off), configures the mode
+  and ramp objects, reads back `0x6061` from every drive, confirms the
+  shoulder's `0x60C2` period, seeds `0x60C1` with the measured pose, preloads
+  `0x607A`, and only then writes the enable controlword (`0x2F` for Profile
+  Position, `0x1F` for IP) and confirms Operation Enabled. A missing or wrong
+  answer holds the arm disabled and retries after 0.5 s.
+- While the shoulder runs IP, the node streams `0x60C1` every control cycle
+  so the interpolation buffer cannot starve; a steady target is not
+  deduplicated away.
+- The actual mode is re-read every 10 cycles. If an armed drive leaves its
+  configured mode, the node drops the enable, holds every joint at its
+  measured tick, and re-runs the enable sequence instead of leaving one
+  joint frozen while the rest of the arm moves.
+- The shoulder IP path is opt-in through the `shoulder_ip_mode` parameter
+  (default from `MOTOR_IP_JOINTS`). Launch with `shoulder_ip_mode:=false` for
+  the known-good all-Profile-Position behaviour.
 - `/ARM/HARDWARE/FAULT_RESET` runs the CiA 402 shutdown / reset-edge /
   shutdown handshake with paced settle, pulse, and confirm waits, retrying a
   few times. It is refused while the arm is enabled, torque is off, or the
