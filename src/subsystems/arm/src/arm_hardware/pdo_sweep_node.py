@@ -4,15 +4,16 @@ Run it next to ``can_comms`` (``pdo_sweep_launch.xml`` does both). Every
 request is an SDO upload; the node never writes a target, controlword, or
 configuration, so it cannot move the arm or change the drives.
 
-The sweep reports identity, scaling (encoder resolution, gear ratio, feed
-constant), supported modes, Profile Position/IP objects, state, and the PDO
-communication/mapping configuration. PDO mapping entries are decoded into
-object names, which makes the default RPDO/TPDO layout readable.
+Before the sweep it reads each drive's statusword and refuses to continue if
+a drive reports Operation Enabled, unless ``allow_while_enabled`` is set.
+Each request is retried on timeout, segmented uploads are reported instead
+of being mistaken for missing objects, and every row carries its response
+time. The final report includes a timeout/abort/segmented summary.
 """
 
 import json
 import time
-from collections import namedtuple
+from collections import Counter, namedtuple
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -36,10 +37,17 @@ from helpers.arm_constants import (
 
 from .open_can_handler import OPEN_CAN, OpenCanHandler
 
-# One request per step keeps the SDO server from being flooded and gives each
-# response time to arrive before the timeout is declared.
-SDO_STEP_SEC = 0.03
-SDO_TIMEOUT_SEC = 0.25
+# The timer runs faster than the default request spacing so a parameter change
+# takes effect on the next object without recreating the timer.
+SDO_TICK_SEC = 0.02
+DEFAULT_STEP_SEC = 0.05
+DEFAULT_TIMEOUT_SEC = 0.5
+DEFAULT_RETRIES = 2
+
+# CiA 301 initiate-upload response: the object is larger than four bytes and
+# would need a segmented transfer, which this read-only sweep does not do.
+INITIATE_UPLOAD_RESPONSE = 0x41
+OPERATION_ENABLED_BIT = 0x0004
 
 # CiA 402 object names used when decoding a PDO mapping entry.
 PDO_OBJECT_NAMES = {
@@ -103,6 +111,21 @@ def format_mapping_entry(value: int) -> str:
     bits = int(value) & 0xFF
     name = PDO_OBJECT_NAMES.get(index, "unknown object")
     return f"0x{index:04X}:{subindex:02X} {name} ({bits} bit)"
+
+
+def classify_note(note) -> str:
+    """Bucket one sweep row for the summary line."""
+    if note is None:
+        return "answered"
+    if note == "timeout":
+        return "timeout"
+    if note.startswith("SDO abort"):
+        return "abort"
+    if note.startswith("segmented"):
+        return "segmented"
+    if note == "send failed":
+        return "send failed"
+    return "decode failed"
 
 
 def sweep_plan(joint: ArmJoint) -> list:
@@ -198,13 +221,24 @@ class PdoSweepNode(Node):
         self.declare_parameter("startup_delay_sec", 2.0)
         self.declare_parameter("allow_while_enabled", False)
         self.declare_parameter("output_path", "")
+        self.declare_parameter("step_sec", DEFAULT_STEP_SEC)
+        self.declare_parameter("timeout_sec", DEFAULT_TIMEOUT_SEC)
+        self.declare_parameter("retries", DEFAULT_RETRIES)
+        self.declare_parameter("once", False)
 
         self.__arm_enabled = False
         self.__results = {}
         self.__queue = []
         self.__pending = None
         self.__active = False
+        self.__phase = "idle"
+        self.__preflight = {}
+        self.__stats = Counter()
         self.__auto_timer = None
+        self.__last_send_at = 0.0
+        self.__step_sec = DEFAULT_STEP_SEC
+        self.__timeout_sec = DEFAULT_TIMEOUT_SEC
+        self.__retries = DEFAULT_RETRIES
 
         self.__handler = OpenCanHandler(self)
         self.__can_publishers = {}
@@ -232,7 +266,7 @@ class PdoSweepNode(Node):
             qos_profile=10,
         )
         self.create_service(Trigger, "~/sweep", self.__on_sweep)
-        self.create_timer(SDO_STEP_SEC, self.__step)
+        self.create_timer(SDO_TICK_SEC, self.__step)
 
         delay = max(0.1, float(
             self.get_parameter("startup_delay_sec").value))
@@ -288,51 +322,85 @@ class PdoSweepNode(Node):
         return response
 
     def __start_sweep(self):
-        """Reset the result table and queue one sweep per joint."""
+        """Start with a preflight statusword read unless it is waived."""
         if self.__active:
             return False, "a sweep is already running"
-        if (self.__arm_enabled
-                and not bool(self.get_parameter(
-                    "allow_while_enabled").value)):
-            return False, (
-                "arm is enabled; disable it or set "
-                "allow_while_enabled:=true")
+        self.__step_sec = max(
+            0.0, float(self.get_parameter("step_sec").value))
+        self.__timeout_sec = max(
+            0.01, float(self.get_parameter("timeout_sec").value))
+        self.__retries = max(0, int(self.get_parameter("retries").value))
+        self.__last_send_at = 0.0
+        self.__stats = Counter()
+        self.__pending = None
+
+        if bool(self.get_parameter("allow_while_enabled").value):
+            self.__begin_sweep()
+            return True, "sweep started"
+
+        self.__phase = "preflight"
+        self.__active = True
+        self.__preflight = {}
+        self.__queue = [
+            _Request("preflight", joint, 0x6041, 0, "statusword", False)
+            for joint in JOINT_MESSAGE_IDS
+        ]
+        self.get_logger().info(
+            "Checking drive state before the sweep (0x6041)")
+        return True, "preflight started"
+
+    def __begin_sweep(self):
+        """Queue the main object sweep."""
+        self.__phase = "sweep"
+        self.__active = True
         self.__results = {joint: [] for joint in JOINT_MESSAGE_IDS}
         self.__queue = []
         for joint in JOINT_MESSAGE_IDS:
             self.__queue.extend(sweep_plan(joint))
         self.__pending = None
-        self.__active = True
         self.get_logger().info(
             f"Starting read-only SDO sweep of {len(self.__queue)} objects")
-        return True, "sweep started"
 
     def __step(self):
-        """Send the next request or time out the pending one."""
+        """Send the next request, retry a timeout, or finish the phase."""
         if not self.__active:
             return
         now = time.monotonic()
         if self.__pending is not None:
-            current, sent_at = self.__pending
-            if now - sent_at < SDO_TIMEOUT_SEC:
+            current, sent_at, attempt, first_sent_at = self.__pending
+            if now - sent_at < self.__timeout_sec:
                 return
-            self.__record(current, None, "timeout")
+            if attempt <= self.__retries:
+                if self.__handler.request_object(
+                        current.joint, current.index, current.subindex):
+                    self.__last_send_at = now
+                    self.__pending = (
+                        current, now, attempt + 1, first_sent_at)
+                    return
+                self.__record(
+                    current, None, "send failed", now - first_sent_at)
+            else:
+                self.__record(
+                    current, None, "timeout", now - first_sent_at)
             self.__pending = None
         if not self.__queue:
             self.__finish()
             return
+        if now - self.__last_send_at < self.__step_sec:
+            return
         current = self.__queue.pop(0)
         if not self.__handler.request_object(
                 current.joint, current.index, current.subindex):
-            self.__record(current, None, "send failed")
+            self.__record(current, None, "send failed", 0.0)
             return
-        self.__pending = (current, now)
+        self.__last_send_at = now
+        self.__pending = (current, now, 1, now)
 
     def __on_can_received(self, msg: Can):
         """Decode the response to the pending request."""
         if self.__pending is None:
             return
-        current, _sent_at = self.__pending
+        current, _sent_at, _attempt, first_sent_at = self.__pending
         resolved = self.__handler.resolve_message(msg.id)
         if resolved is None or resolved[0] != current.joint:
             return
@@ -349,23 +417,32 @@ class PdoSweepNode(Node):
             return
         if index != current.index or subindex != current.subindex:
             return
+        elapsed = time.monotonic() - first_sent_at
         if message_type == OPEN_CAN.MESSAGE_TYPE.ABORT:
             code = sum(
                 can_message.signals[f"DATA{byte + 1}"].value
                 << (8 * byte) for byte in range(4))
-            self.__record(current, None, f"SDO abort 0x{code:08X}")
+            self.__record(current, None, f"SDO abort 0x{code:08X}", elapsed)
+        elif message_type == INITIATE_UPLOAD_RESPONSE:
+            self.__record(
+                current, None, "segmented upload (unsupported)", elapsed)
         else:
             value = self.__handler.decode_raw(
                 can_message, current.index,
                 signed=current.signed, subindex=current.subindex)
             self.__record(
-                current, value, None if value is not None else "decode")
+                current, value,
+                None if value is not None else "decode failed", elapsed)
         self.__pending = None
 
-    def __record(self, request, value, note):
+    def __record(self, request, value, note, elapsed):
         """Store one row and queue mapping entries when a count is read."""
+        if request.section == "preflight":
+            self.__preflight[request.joint] = value
+            return
         self.__results[request.joint].append(
-            (request.section, request.label, value, note))
+            (request.section, request.label, value, note, elapsed))
+        self.__stats[classify_note(note)] += 1
         if (request.section == "map"
                 and request.index in MAPPING_PREFIXES
                 and request.subindex == 0
@@ -382,15 +459,50 @@ class PdoSweepNode(Node):
     # ------------------------------------------------------------------
 
     def __finish(self):
-        """Print the collected report and optionally write it as JSON."""
+        """Evaluate the preflight, or print and optionally exit."""
+        if self.__phase == "preflight":
+            self.__finish_preflight()
+            return
         self.__active = False
+        self.__phase = "idle"
         lines = []
         for joint in JOINT_MESSAGE_IDS:
             lines.extend(self.__format_joint(joint))
+        summary = ", ".join(
+            f"{name}={count}"
+            for name, count in sorted(self.__stats.items()))
+        lines.append(f"summary: {summary or 'no replies'}")
         self.get_logger().info("\n" + "\n".join(lines))
         path = str(self.get_parameter("output_path").value).strip()
         if path:
             self.__write_json(path)
+        if bool(self.get_parameter("once").value):
+            self.get_logger().info("Exiting after the sweep (once:=true)")
+            rclpy.shutdown()
+
+    def __finish_preflight(self):
+        """Refuse the sweep when a drive is already operation enabled."""
+        self.__active = False
+        self.__phase = "idle"
+        enabled = [
+            joint.name for joint, status in self.__preflight.items()
+            if isinstance(status, int) and status & OPERATION_ENABLED_BIT]
+        missing = [
+            joint.name for joint, status in self.__preflight.items()
+            if status is None]
+        if enabled:
+            self.get_logger().error(
+                f"Refusing to sweep: Operation Enabled on "
+                f"{', '.join(enabled)}. Disable the arm or set "
+                f"allow_while_enabled:=true")
+            if bool(self.get_parameter("once").value):
+                self.get_logger().info("Exiting after the preflight")
+                rclpy.shutdown()
+            return
+        if missing:
+            self.get_logger().warning(
+                f"No statusword from {', '.join(missing)}; continuing")
+        self.__begin_sweep()
 
     def __format_joint(self, joint):
         """Format every row collected for one joint."""
@@ -408,12 +520,14 @@ class PdoSweepNode(Node):
                 "powered?)")
             return lines
         section = None
-        for row_section, label, value, note in rows:
+        for row_section, label, value, note, elapsed in rows:
             if row_section != section:
                 section = row_section
                 lines.append(f"  [{section}]")
             formatted = _format_value(row_section, label, value, note)
-            lines.append(f"    {label:<32} {formatted}")
+            lines.append(
+                f"    {label:<32} {formatted}  "
+                f"[{elapsed * 1000:5.0f} ms]")
         return lines
 
     def __write_json(self, path):
@@ -426,8 +540,9 @@ class PdoSweepNode(Node):
                     "label": label,
                     "value": value,
                     "note": note,
+                    "elapsed_ms": round(elapsed * 1000.0),
                 }
-                for section, label, value, note in rows
+                for section, label, value, note, elapsed in rows
             ]
         try:
             with open(path, "w", encoding="utf-8") as handle:

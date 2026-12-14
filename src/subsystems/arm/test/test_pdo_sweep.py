@@ -1,6 +1,7 @@
 """Tests for the read-only PDO sweep helpers."""
 
 from arm_hardware.pdo_sweep_node import (
+    classify_note,
     expected_cob_ids,
     format_mapping_entry,
     sweep_plan,
@@ -42,3 +43,12 @@ def test_sweep_plan_covers_the_pdo_and_ip_objects():
             (0x608F, 1), (0x6091, 2), (0x60C2, 1), (0x6086, 0)):
         assert expected in objects
     assert all(item.joint == ArmJoint.ELBOW for item in plan)
+
+
+def test_classify_note_buckets_rows_for_the_summary():
+    assert classify_note(None) == "answered"
+    assert classify_note("timeout") == "timeout"
+    assert classify_note("SDO abort 0x06020000") == "abort"
+    assert classify_note("segmented upload (unsupported)") == "segmented"
+    assert classify_note("send failed") == "send failed"
+    assert classify_note("decode failed") == "decode failed"
