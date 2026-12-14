@@ -19,7 +19,11 @@ _run_ip() {
 }
 
 _run_ip link set can0 down >/dev/null 2>&1 || true
-if ! _run_ip link set can0 type can bitrate 1000000 berr-reporting on; then
+# restart-ms makes the controller recover from bus-off automatically instead
+# of staying stuck until the next manual reset.  berr-reporting surfaces the
+# bus/protocol error frames that can_comms logs and counts.
+if ! _run_ip link set can0 type can bitrate 1000000 \
+        restart-ms 100 berr-reporting on; then
     echo "reset_can: failed to configure can0 at 1 Mbit/s" >&2
     if [ "$(id -u)" -ne 0 ]; then
         echo "  If sudo asked for a password, install the one-time rule:" >&2
