@@ -108,6 +108,48 @@ STATUSWORD_BITS = (
 )
 
 
+def can_error_classes(error_id):
+    """Return the readable class names set in a SocketCAN error ID."""
+    return [name for bit, name in CAN_ERROR_CLASSES if int(error_id) & bit]
+
+
+# Classes that justify resetting the interface.  Protocol/bus/ack/transceiver
+# errors are reported and aggregated but do not trigger a reset: bouncing
+# can0 while the bus is live tends to create more errors, and the controller
+# already auto-restarts from bus-off with restart-ms.
+FATAL_CAN_ERROR_CLASSES = frozenset({0x0004, 0x0040})
+
+CAN_ERROR_HINTS = {
+    0x0001: "host transmit timed out; check bus-off state and interface load",
+    0x0002: "another node won arbitration; informational",
+    0x0004: "controller warning/overflow; check bus load and RX backlog",
+    0x0008: "verify bitrate/clock on every node, termination, and ground",
+    0x0010: "transceiver wiring fault; check CAN_H/CAN_L and node power",
+    0x0020: "no node acknowledged; check wiring, termination, and power",
+    0x0040: "bus off; check termination, wiring, node power, and bitrate",
+    0x0080: "physical-layer fault; check CAN_H/CAN_L, termination, ground",
+    0x0100: "controller auto-restarted after bus-off; verify wiring",
+    0x0200: "TX/RX error counters are valid in this frame",
+}
+
+
+def can_error_is_fatal(error_id):
+    """Return True when an error class warrants an interface reset."""
+    return any(
+        int(error_id) & bit for bit in FATAL_CAN_ERROR_CLASSES)
+
+
+def can_error_hint(error_id):
+    """Return operator hints for the error classes in *error_id*."""
+    hints = []
+    for bit, _name in CAN_ERROR_CLASSES:
+        if int(error_id) & bit:
+            hint = CAN_ERROR_HINTS.get(bit)
+            if hint and hint not in hints:
+                hints.append(hint)
+    return "; ".join(hints) if hints else "no specific hint"
+
+
 def describe_can_error(error_id, data):
     """
     Return a fully expanded description of one SocketCAN error frame.
@@ -122,9 +164,7 @@ def describe_can_error(error_id, data):
     buffer = [int(value) & 0xFF for value in data]
     buffer.extend([0] * (8 - len(buffer)))
 
-    classes = [
-        name for bit, name in CAN_ERROR_CLASSES if int(error_id) & bit
-    ]
+    classes = can_error_classes(error_id)
     details = []
     if int(error_id) & 0x0002:
         details.append(f"lost_arbitration_bit={buffer[0]}")

@@ -1,4 +1,7 @@
+import shutil
 import subprocess
+import time
+from collections import deque
 from pathlib import Path
 
 import can
@@ -16,7 +19,11 @@ from constants.CAN_constants import (
     TEENSY_ESTOP_TOPIC,
 )
 from constants.can_encoding import TeensyCommunication
-from constants.status_codes import describe_can_error
+from constants.status_codes import (
+    can_error_hint,
+    can_error_is_fatal,
+    describe_can_error,
+)
 
 import rclpy.publisher
 import rclpy.subscription
@@ -25,7 +32,15 @@ from std_msgs.msg import Bool
 INTERFACE = "socketcan"
 CHANNEL = "can0"
 BIT_RATE = 1000000  # 1 Mbps
-ERROR_THRESHOLD = 5  # Number of errors before resetting the CAN network
+# Only fatal classes (bus-off, controller) count toward a reset.  Protocol,
+# bus, ack, and transceiver errors are logged and aggregated but do not
+# bounce can0: restart-ms already recovers bus-off, and a reset while the bus
+# is live tends to create more errors.
+FATAL_ERROR_THRESHOLD = 5
+ERROR_WINDOW_SEC = 5.0
+RESET_BACKOFF_INITIAL_SEC = 2.0
+RESET_BACKOFF_MAX_SEC = 30.0
+ERROR_LOG_REPEAT_SEC = 0.5
 CAN_ERROR_TOPIC = "can_err"
 
 
@@ -36,13 +51,16 @@ class CAN(Node):
     __can_tx_subscriptions: dict[CAN_MESSAGE_IDS, rclpy.subscription.Subscription]
     __notifier: can.Notifier | None
 
-    ERROR_THRESHOLD = 5  # Number of errors before resetting the CAN network
     __error_count = 0  # Current number of errors
 
     def __init__(self) -> None:
         super().__init__("CAN_node")
         self.__estop = False
         self.__error_count = 0
+        self.__fatal_times = deque()
+        self.__last_error_log_at = 0.0
+        self.__last_reset_at = float("-inf")
+        self.__reset_backoff = RESET_BACKOFF_INITIAL_SEC
         if not self.reset_network():
             self.get_logger().error(
                 "Continuing with the current can0 configuration; verify the "
@@ -136,22 +154,79 @@ class CAN(Node):
                 "E-STOP cleared, CAN output re-enabled")
 
     def __on_can_error(self, msg: Can):
+        """
+        Log one error frame and reset only when fatal errors pile up.
+
+        Protocol/bus/ack/transceiver errors are reported with a full decode
+        and a remediation hint but never bounce can0.  Bus-off and
+        controller errors count toward a reset inside a sliding window, with
+        an exponential backoff so a persistent physical fault cannot turn
+        into a reset storm.
+        """
+        now = time.monotonic()
         self.__error_count += 1
-        self.get_logger().warning(
-            f"CAN error 0x{msg.id:03x}: "
-            f"{describe_can_error(msg.id, msg.buf)} "
-            f"({self.__error_count}/{ERROR_THRESHOLD})"
-        )
-        if self.__error_count >= ERROR_THRESHOLD:
+        if now - self.__last_reset_at > RESET_BACKOFF_MAX_SEC:
+            self.__reset_backoff = RESET_BACKOFF_INITIAL_SEC
+
+        fatal = can_error_is_fatal(msg.id)
+        text = describe_can_error(msg.id, msg.buf)
+        hint = can_error_hint(msg.id)
+        if now - self.__last_error_log_at >= ERROR_LOG_REPEAT_SEC:
+            self.__last_error_log_at = now
+            self.get_logger().warning(
+                f"CAN error {'[fatal]' if fatal else '[bus]'}: {text}; "
+                f"hint: {hint} (total {self.__error_count})")
+
+        if not fatal:
+            return
+
+        self.__fatal_times.append(now)
+        cutoff = now - ERROR_WINDOW_SEC
+        while self.__fatal_times and self.__fatal_times[0] < cutoff:
+            self.__fatal_times.popleft()
+        if len(self.__fatal_times) < FATAL_ERROR_THRESHOLD:
+            return
+        if now - self.__last_reset_at < self.__reset_backoff:
+            self.get_logger().debug(
+                f"Fatal CAN errors waiting on reset backoff "
+                f"({self.__reset_backoff:.1f}s)")
+            return
+
+        self.get_logger().error(
+            f"{len(self.__fatal_times)} fatal CAN errors in "
+            f"{ERROR_WINDOW_SEC:.1f}s; resetting can0 (next backoff "
+            f"{min(self.__reset_backoff * 2, RESET_BACKOFF_MAX_SEC):.1f}s)")
+        self.__log_interface_stats("before reset")
+        self.__last_reset_at = now
+        self.__fatal_times.clear()
+        self.__reset_backoff = min(
+            self.__reset_backoff * 2, RESET_BACKOFF_MAX_SEC)
+        if not self.reset_network():
             self.get_logger().error(
-                f"CAN error threshold reached ({self.__error_count} errors), "
-                "resetting the CAN network"
-            )
-            if not self.reset_network():
-                self.get_logger().error(
-                    "CAN reset failed; continued errors may be because can0 "
-                    "is down or still in bus-off")
-            self.__error_count = 0
+                "CAN reset failed; continued errors may be because can0 is "
+                "down or still in bus-off")
+        else:
+            self.__log_interface_stats("after reset")
+
+    def __log_interface_stats(self, label: str):
+        """Log the socketcan state, error counters, and timestamps."""
+        ip_command = shutil.which("ip") or "/sbin/ip"
+        try:
+            result = subprocess.run(
+                [ip_command, "-details", "-statistics", "link", "show",
+                 CHANNEL],
+                capture_output=True, text=True, timeout=2.0, check=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.get_logger().warning(
+                f"Could not read {CHANNEL} statistics ({label}): {error}")
+            return
+        if result.returncode != 0:
+            self.get_logger().warning(
+                f"ip link show {CHANNEL} failed ({label}): "
+                f"{result.stderr.strip()}")
+            return
+        for line in result.stdout.strip().splitlines():
+            self.get_logger().info(f"{CHANNEL} {label}: {line.strip()}")
 
     def __send_safe_stop(self, include_estop: bool = True):
         """Send the transport-owned safe defaults on /ESTOP or shutdown.
