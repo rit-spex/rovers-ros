@@ -22,12 +22,15 @@ source scripts/source.sh
 # Source, then build the workspace with colcon
 source scripts/source.sh --build
 
-# Source, then rebuild the arm/hardware packages only
+# Source, then build every package except the simulation-heavy ones
 # (skips Gazebo and pointcloud)
-source scripts/source.sh --arm
+source scripts/source.sh --build --arm
 
 # Source, then stop any previous stack and launch the real rover
 source scripts/source.sh --run
+
+# Same, plus the simulated wrist/gripper Teensy node
+source scripts/source.sh --run --astn
 
 # Both
 source scripts/source.sh --build --run
