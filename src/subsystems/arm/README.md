@@ -106,7 +106,9 @@ For each OpenCAN joint (node IDs 1/2/3 for base/shoulder/elbow) it reports:
 - modes: `0x6060`, `0x6061`, `0x6502`;
 - Profile Position and IP objects: `0x6081`, `0x6083`, `0x6084`, `0x6086`,
   `0x60C1`, `0x60C2`, `0x60C5`, `0x60C6`;
-- state: `0x6041`, `0x603F`, `0x6064`;
+- state: `0x6041`, `0x603F`, `0x6064`; the statusword fault bit (bit 3) is
+  reported as ignored because these drives assert `0x043F` at power-on and
+  remain operational;
 - PDO communication and mapping: `0x1400`-`0x1402`, `0x1800`-`0x1802`,
   `0x1600`-`0x1602`, `0x1A00`-`0x1A02`, plus `0x1005`-`0x1007`, `0x1014`,
   `0x1017`. Mapping entries are decoded into object names.

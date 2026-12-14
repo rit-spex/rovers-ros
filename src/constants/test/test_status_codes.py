@@ -5,7 +5,6 @@ from constants.status_codes import (
     can_error_is_fatal,
     describe_can_error,
     describe_statusword,
-    statusword_has_fault,
 )
 
 
@@ -56,14 +55,14 @@ def test_can_error_hint_matches_the_classes():
     assert can_error_hint(0x800) == "no specific hint"
 
 
-def test_statusword_describes_fault_and_active_bits():
+def test_statusword_ignores_the_fault_bit():
     text = describe_statusword(0x043F)
 
-    assert "fault" in text
+    assert "fault bit ignored" in text
+    assert "fault," not in text
     assert "operation enabled" in text
     assert "target reached" in text
-    assert statusword_has_fault(0x043F)
 
 
-def test_statusword_without_fault_bit():
-    assert not statusword_has_fault(0x0027)
+def test_statusword_without_the_ignored_bit():
+    assert "fault" not in describe_statusword(0x0027)

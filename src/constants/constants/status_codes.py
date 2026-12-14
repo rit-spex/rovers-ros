@@ -90,12 +90,13 @@ TRANSCEIVER_STATES = {
     0x80: "CANH/CANL short",
 }
 
-# CiA 402 statusword bits (0x6041).
+# CiA 402 statusword bits (0x6041).  Bit 3 is deliberately absent: these
+# YZ-AIM drives report 0x043F at power-on and stay operational, so the fault
+# bit is ignored rather than treated as a lock-up.
 STATUSWORD_BITS = (
     (1 << 0, "ready to switch on"),
     (1 << 1, "switched on"),
     (1 << 2, "operation enabled"),
-    (1 << 3, "fault"),
     (1 << 4, "voltage enabled"),
     (1 << 5, "quick stop"),
     (1 << 6, "switch on disabled"),
@@ -106,6 +107,9 @@ STATUSWORD_BITS = (
     (1 << 12, "setpoint acknowledge"),
     (1 << 13, "following error"),
 )
+
+# One of these drives asserting 0x043F at boot is not a stop condition.
+IGNORED_STATUSWORD_BITS = 1 << 3
 
 
 def can_error_classes(error_id):
@@ -193,15 +197,13 @@ def describe_statusword(value):
     """
     Return the set CiA 402 statusword bits as readable names.
 
-    This is a bit-level description, not a state-machine decoder: a value
-    such as ``0x043F`` includes the fault bit and reports the other active
-    flags alongside it.
+    This is a bit-level description, not a state-machine decoder.  The fault
+    bit (bit 3) is reported as ignored rather than as a fault: these drives
+    assert it at power-on (``0x043F``) and remain operational.
     """
-    return ", ".join(
+    names = [
         name for bit, name in STATUSWORD_BITS if int(value) & bit
-    ) or "none"
-
-
-def statusword_has_fault(value):
-    """Return True when the CiA 402 statusword fault bit is set."""
-    return bool(int(value) & (1 << 3))
+    ]
+    if int(value) & IGNORED_STATUSWORD_BITS:
+        names.append("fault bit ignored")
+    return ", ".join(names) or "none"
