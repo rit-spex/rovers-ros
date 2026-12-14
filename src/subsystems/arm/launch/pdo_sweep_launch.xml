@@ -1,0 +1,12 @@
+<launch>
+	<!-- Run the CAN transport and the read-only PDO/OD sweep together.
+	     The sweep sends only SDO uploads, so it never moves the arm. -->
+	<arg name="auto_sweep" default="true"></arg>
+	<arg name="output_path" default=""></arg>
+
+	<node pkg="can_comms" exec="can_comms_node" name="can_comms"></node>
+	<node pkg="arm" exec="pdo_sweep_node" name="pdo_sweep" output="screen">
+		<param name="auto_sweep" value="$(var auto_sweep)"></param>
+		<param name="output_path" value="$(var output_path)"></param>
+	</node>
+</launch>

@@ -17,7 +17,8 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name, ['launch/' + package_name + '_launch.xml']),
+        ('share/' + package_name, ['launch/' + package_name + '_launch.xml',
+                                   'launch/pdo_sweep_launch.xml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -41,6 +42,7 @@ setup(
             'arm_end_effector_node = '
             'arm_end_effector.arm_end_effector_node:main',
             'arm_hardware_node = arm_hardware.arm_hardware_node:main',
+            'pdo_sweep_node = arm_hardware.pdo_sweep_node:main',
             'arm_simulated_teensy_node = '
             'arm_hardware.arm_simulated_teensy_node:main',
             'arm_sniffer_node = arm_sniffer.arm_sniffer_node:main',

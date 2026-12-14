@@ -84,6 +84,42 @@ The map is read-only — it never transmits, so it cannot disturb the bus.
 Pass `-p joint_log_path:=/path/to/joints.csv` to stream every control cycle's
 measured and commanded joint angles to a CSV file.
 
+## `pdo_sweep_node`
+
+Read-only SDO sweep of the OpenCAN drives' CiA 402 and PDO configuration.
+It sends only SDO uploads, so it cannot move the arm or change a drive. Run
+it with the CAN transport:
+
+```bash
+ros2 launch arm pdo_sweep_launch.xml
+# or, separately:
+ros2 run can_comms can_comms_node
+ros2 run arm pdo_sweep_node
+ros2 service call /pdo_sweep/sweep std_srvs/srv/Trigger
+```
+
+For each OpenCAN joint (node IDs 1/2/3 for base/shoulder/elbow) it reports:
+
+- identity and scaling: `0x1000`, `0x1018`, `0x608F`, `0x6090`, `0x6091`,
+  `0x6092` — the encoder resolution, gear ratio, and feed constant that
+  define the joint units;
+- modes: `0x6060`, `0x6061`, `0x6502`;
+- Profile Position and IP objects: `0x6081`, `0x6083`, `0x6084`, `0x6086`,
+  `0x60C1`, `0x60C2`, `0x60C5`, `0x60C6`;
+- state: `0x6041`, `0x603F`, `0x6064`;
+- PDO communication and mapping: `0x1400`-`0x1402`, `0x1800`-`0x1802`,
+  `0x1600`-`0x1602`, `0x1A00`-`0x1A02`, plus `0x1005`-`0x1007`, `0x1014`,
+  `0x1017`. Mapping entries are decoded into object names.
+
+Parameters: `auto_sweep` (default true), `startup_delay_sec`,
+`allow_while_enabled` (default false; the sweep refuses to run while the arm
+is enabled), and `output_path` for a JSON copy.
+
+Limitation: this reads PDO *configuration* over SDO. Live PDO frames
+(`0x181`/`0x201` and heartbeats) are not shown because `can_comms` forwards
+only known message IDs; extending it with a raw-forward topic would let the
+sweep and bus map display actual PDO traffic.
+
 ## Limit modes and joint locks
 
 `arm_master_node` owns the arm limit mode, joint-lock state, and
