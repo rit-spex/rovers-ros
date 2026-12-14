@@ -23,6 +23,7 @@ from constants.status_codes import (
     can_error_hint,
     can_error_is_fatal,
     describe_can_error,
+    is_ignored_can_error,
 )
 
 import rclpy.publisher
@@ -164,6 +165,8 @@ class CAN(Node):
         into a reset storm.
         """
         now = time.monotonic()
+        if is_ignored_can_error(msg.id):
+            return
         self.__error_count += 1
         if now - self.__last_reset_at > RESET_BACKOFF_MAX_SEC:
             self.__reset_backoff = RESET_BACKOFF_INITIAL_SEC
@@ -354,6 +357,8 @@ class JETSON_LISTENER(can.Listener):
         # Error frames are not addressed to a motor; route them to the bus
         # health path before the E_STOP/ID lookup below.
         if msg.is_error_frame:
+            if is_ignored_can_error(msg.arbitration_id):
+                return
             self.__error_publisher.publish(
                 Can(id=msg.arbitration_id, buf=self.__buffer(msg))
             )

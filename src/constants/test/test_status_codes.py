@@ -5,6 +5,7 @@ from constants.status_codes import (
     can_error_is_fatal,
     describe_can_error,
     describe_statusword,
+    is_ignored_can_error,
 )
 
 
@@ -46,6 +47,13 @@ def test_only_bus_off_and_controller_errors_are_fatal():
     assert can_error_is_fatal(0x004)  # controller
     assert not can_error_is_fatal(0x088)  # protocol + bus error
     assert not can_error_is_fatal(0x020)  # no ack
+
+
+def test_0x088_is_the_only_ignored_error_frame():
+    assert is_ignored_can_error(0x088)
+    assert is_ignored_can_error(0x20000088)  # CAN_ERR_FLAG still set
+    assert not is_ignored_can_error(0x084)
+    assert not is_ignored_can_error(0x040)
 
 
 def test_can_error_hint_matches_the_classes():

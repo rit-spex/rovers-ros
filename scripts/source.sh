@@ -652,17 +652,19 @@ if [ "$_source_run" = "1" ]; then
             || return 0
         echo "[+] Stopping rovers-autoboot.service (unit stays enabled)..."
         if [ "$(id -u 2>/dev/null)" = "0" ]; then
-            if systemctl stop rovers-autoboot.service; then
+            if systemctl stop --no-block rovers-autoboot.service; then
                 _source_stopped_autoboot=1
                 return 0
             fi
         elif command -v sudo >/dev/null 2>&1; then
-            if sudo -n systemctl stop rovers-autoboot.service 2>/dev/null; then
+            if sudo -n systemctl stop --no-block \
+                    rovers-autoboot.service 2>/dev/null; then
                 _source_stopped_autoboot=1
                 return 0
             fi
             if [ -t 0 ] || [ -t 2 ]; then
-                if sudo systemctl stop rovers-autoboot.service; then
+                if sudo systemctl stop --no-block \
+                        rovers-autoboot.service; then
                     _source_stopped_autoboot=1
                     return 0
                 fi
@@ -698,7 +700,11 @@ if [ "$_source_run" = "1" ]; then
                 _source_launch_file="main_launch.xml"
                 echo "[+] Launching main..."
             fi
-            ros2 launch main "$_source_launch_file"
+            # Run from the workspace root, matching autoboot.sh.
+            if ! (cd "$_ws_dir" && \
+                    ros2 launch main "$_source_launch_file"); then
+                echo "[!] Manual stack exited with an error." >&2
+            fi
             if [ "$_source_stopped_autoboot" = "1" ]; then
                 echo "[+] Manual stack exited. Autoboot is still enabled and"
                 echo "    will start on the next boot. Restart it now with:"

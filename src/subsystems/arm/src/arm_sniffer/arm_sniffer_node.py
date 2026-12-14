@@ -32,6 +32,7 @@ from constants.status_codes import (
     can_error_classes,
     can_error_hint,
     describe_can_error,
+    is_ignored_can_error,
 )
 from helpers.arm_constants import (
     ACTION_ACTIVE_TOPIC,
@@ -236,6 +237,8 @@ class ArmSnifferNode(Node):
 
     def __on_can_error_received(self, msg: Can):
         """Record one fully decoded SocketCAN error frame."""
+        if is_ignored_can_error(msg.id):
+            return
         self.__can_error_count += 1
         for name in can_error_classes(msg.id):
             self.__can_error_classes[name] += 1

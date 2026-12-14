@@ -143,6 +143,17 @@ def can_error_is_fatal(error_id):
         int(error_id) & bit for bit in FATAL_CAN_ERROR_CLASSES)
 
 
+# Error-frame IDs the stack deliberately ignores.  0x088 is a non-blocking
+# protocol/bus error (commonly a bit-stuffing error) that does not stop the
+# bus; it stays visible in the kernel's ip -statistics counters.
+IGNORED_CAN_ERROR_IDS = frozenset({0x088})
+
+
+def is_ignored_can_error(error_id):
+    """Return True when *error_id* is on the ignored-error list."""
+    return (int(error_id) & 0x1FFFFFFF) in IGNORED_CAN_ERROR_IDS
+
+
 def can_error_hint(error_id):
     """Return operator hints for the error classes in *error_id*."""
     hints = []
