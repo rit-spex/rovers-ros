@@ -57,6 +57,26 @@ src/subsystems/arm/
 | `arm_master_node` | implemented | Control ownership, readiness, arm state, and authorized pose stream |
 | `arm_sniffer_node` | implemented (debug) | Read-only joint and state snapshot printer |
 
+## `arm_sniffer_node`
+
+Run it directly; it is deliberately not part of a launch file:
+
+```bash
+ros2 run arm arm_sniffer_node
+```
+
+Every second it prints the arm state block and joint table, then a CAN error
+section. The `CAN errors` section listens on `can_err`, the raw SocketCAN
+error topic published by `can_comms`, and shows the total count plus the last
+five frames with their age. Each row is the full `describe_can_error` output:
+error classes, controller/protocol/location/transceiver detail, TX/RX error
+counters, and the raw ID and eight-byte payload. Errors are also logged
+immediately at warning level as they arrive, so a burst is not lost between
+one-second snapshots.
+
+Pass `-p joint_log_path:=/path/to/joints.csv` to stream every control cycle's
+measured and commanded joint angles to a CSV file.
+
 ## Limit modes and joint locks
 
 `arm_master_node` owns the arm limit mode, joint-lock state, and

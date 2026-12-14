@@ -12,11 +12,13 @@ cycle's measured and commanded joint angles to a CSV file.
 
 import math
 import time
+from collections import deque
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
+from custom_interfaces.msg import Can
 from std_msgs.msg import (
     Bool,
     Float32,
@@ -25,6 +27,7 @@ from std_msgs.msg import (
     UInt8MultiArray,
 )
 
+from constants.status_codes import describe_can_error
 from helpers.arm_constants import (
     ACTION_ACTIVE_TOPIC,
     ARM_CONTROL_SOURCE_TOPIC,
@@ -50,6 +53,12 @@ JOINT_LOG_FIELDS = (
     *(f"tgt_{name}" for name in ARM_JOINTS),
 )
 
+# The CAN transport publishes every SocketCAN error frame here as the raw
+# id and 8-byte payload, so the sniffer can decode the same detail the
+# transport logs.
+CAN_ERROR_TOPIC = "can_err"
+CAN_ERROR_HISTORY = 5
+
 
 def format_angle(value):
     """Format one angle [rad] in degrees, or a waiting marker."""
@@ -69,6 +78,11 @@ def format_locked_joints(indices, names):
     return ", ".join(selected) if selected else "none"
 
 
+def format_can_error_line(age, text):
+    """Format one CAN error history row with its age in seconds."""
+    return f"{age:6.2f}s  {text}"
+
+
 class ArmSnifferNode(Node):
     """Read-only node that prints arm angles and controller state."""
 
@@ -86,6 +100,8 @@ class ArmSnifferNode(Node):
         self.__locked_joints = None
         self.__planar = None
         self.__active = None
+        self.__can_error_count = 0
+        self.__can_errors = deque(maxlen=CAN_ERROR_HISTORY)
 
         # Optional per-cycle joint log.  Empty path keeps file logging off.
         self.declare_parameter("joint_log_path", "")
@@ -137,6 +153,8 @@ class ArmSnifferNode(Node):
             Bool, ARM_PLANAR_TOPIC, self.__on_planar_received, 10)
         self.create_subscription(
             Int8, ACTION_ACTIVE_TOPIC, self.__on_active_received, 10)
+        self.create_subscription(
+            Can, CAN_ERROR_TOPIC, self.__on_can_error_received, 10)
 
         self.create_timer(SNIFFER_PERIOD_SEC, self.__print_report)
         if self.__log is not None:
@@ -190,6 +208,13 @@ class ArmSnifferNode(Node):
     def __on_active_received(self, msg: Int8):
         """Track the action driver's active action value."""
         self.__active = int(msg.data)
+
+    def __on_can_error_received(self, msg: Can):
+        """Record one fully decoded SocketCAN error frame."""
+        self.__can_error_count += 1
+        text = describe_can_error(msg.id, msg.buf)
+        self.__can_errors.append((time.monotonic(), text))
+        self.get_logger().warning(f"CAN error: {text}")
 
     # ------------------------------------------------------------------
     # Joint log
@@ -266,6 +291,17 @@ class ArmSnifferNode(Node):
                 f"      {joint:<12} {format_angle(current):>8} "
                 f"{format_angle(target):>8} {format_angle(delta):>8}"
             )
+
+        lines.append(
+            f"      CAN errors: {self.__can_error_count} total"
+            f" (last {CAN_ERROR_HISTORY})")
+        if not self.__can_errors:
+            lines.append("      none received")
+        else:
+            now = time.monotonic()
+            for at, text in self.__can_errors:
+                lines.append(
+                    "      " + format_can_error_line(now - at, text))
 
         self.get_logger().info("\n".join(lines))
 
