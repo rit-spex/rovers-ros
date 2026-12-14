@@ -12,7 +12,7 @@ cycle's measured and commanded joint angles to a CSV file.
 
 import math
 import time
-from collections import deque
+from collections import Counter, deque
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -27,7 +27,12 @@ from std_msgs.msg import (
     UInt8MultiArray,
 )
 
-from constants.status_codes import describe_can_error
+from constants.CAN_constants import TEENSY_CAN_MESSAGES
+from constants.status_codes import (
+    can_error_classes,
+    can_error_hint,
+    describe_can_error,
+)
 from helpers.arm_constants import (
     ACTION_ACTIVE_TOPIC,
     ARM_CONTROL_SOURCE_TOPIC,
@@ -58,6 +63,10 @@ JOINT_LOG_FIELDS = (
 # transport logs.
 CAN_ERROR_TOPIC = "can_err"
 CAN_ERROR_HISTORY = 5
+
+# Passive bus sweep: every expected RX message ID is listed, whether it has
+# been seen or not, with its count, age, and smoothed rate.
+BUS_MAP_PERIOD_SEC = 5.0
 
 
 def format_angle(value):
@@ -102,6 +111,12 @@ class ArmSnifferNode(Node):
         self.__active = None
         self.__can_error_count = 0
         self.__can_errors = deque(maxlen=CAN_ERROR_HISTORY)
+        self.__can_error_classes = Counter()
+        self.__bus = {}
+        self.__bus_started = time.monotonic()
+        self.__bus_expected = sum(
+            1 for message in TEENSY_CAN_MESSAGES.values()
+            if message.isforJetson)
 
         # Optional per-cycle joint log.  Empty path keeps file logging off.
         self.declare_parameter("joint_log_path", "")
@@ -156,7 +171,17 @@ class ArmSnifferNode(Node):
         self.create_subscription(
             Can, CAN_ERROR_TOPIC, self.__on_can_error_received, 10)
 
+        # Passive bus sweep: listen to every expected RX frame so the map can
+        # show which IDs are alive, silent, or slow.
+        for message in TEENSY_CAN_MESSAGES.values():
+            if not message.isforJetson:
+                continue
+            self.create_subscription(
+                Can, message.topic_name,
+                self.__make_bus_callback(message.name), 10)
+
         self.create_timer(SNIFFER_PERIOD_SEC, self.__print_report)
+        self.create_timer(BUS_MAP_PERIOD_SEC, self.__print_bus_map)
         if self.__log is not None:
             self.create_timer(DT, self.__log_joints)
 
@@ -212,9 +237,37 @@ class ArmSnifferNode(Node):
     def __on_can_error_received(self, msg: Can):
         """Record one fully decoded SocketCAN error frame."""
         self.__can_error_count += 1
+        for name in can_error_classes(msg.id):
+            self.__can_error_classes[name] += 1
         text = describe_can_error(msg.id, msg.buf)
         self.__can_errors.append((time.monotonic(), text))
-        self.get_logger().warning(f"CAN error: {text}")
+        self.get_logger().warning(
+            f"CAN error: {text}; hint: {can_error_hint(msg.id)}")
+
+    def __make_bus_callback(self, name):
+        """Build a callback that records one CAN frame in the bus map."""
+        def callback(msg: Can):
+            """Update one bus-map entry."""
+            now = time.monotonic()
+            record = self.__bus.get(msg.id)
+            if record is None:
+                record = {
+                    "name": name,
+                    "count": 0,
+                    "last": None,
+                    "interval": None,
+                }
+                self.__bus[msg.id] = record
+            if record["last"] is not None:
+                interval = now - record["last"]
+                if record["interval"] is None:
+                    record["interval"] = interval
+                else:
+                    record["interval"] = (
+                        0.8 * record["interval"] + 0.2 * interval)
+            record["count"] += 1
+            record["last"] = now
+        return callback
 
     # ------------------------------------------------------------------
     # Joint log
@@ -303,6 +356,42 @@ class ArmSnifferNode(Node):
                 lines.append(
                     "      " + format_can_error_line(now - at, text))
 
+        self.get_logger().info("\n".join(lines))
+
+    def __print_bus_map(self):
+        """Print every expected RX CAN ID with its count, age, and rate."""
+        now = time.monotonic()
+        lines = [
+            f"CAN BUS MAP  {now - self.__bus_started:6.1f}s  "
+            f"{len(self.__bus)}/{self.__bus_expected} IDs seen  "
+            f"errors={self.__can_error_count}",
+            f"      {'id':<7} {'name':<26} {'count':>7} "
+            f"{'age':>8} {'rate':>9}",
+        ]
+        for message_id, message in sorted(
+                TEENSY_CAN_MESSAGES.items(), key=lambda item: int(item[0])):
+            if not message.isforJetson:
+                continue
+            key = int(message_id)
+            record = self.__bus.get(key)
+            if record is None:
+                lines.append(
+                    f"      0x{key:03X}   {message.name:<26} "
+                    f"{'never':>7}")
+                continue
+            age = now - record["last"]
+            interval = record["interval"]
+            rate = (
+                f"{1.0 / interval:7.1f}Hz"
+                if interval and interval > 0 else "        -")
+            lines.append(
+                f"      0x{key:03X}   {message.name:<26} "
+                f"{record['count']:7d} {age:7.2f}s {rate:>9}")
+        if self.__can_error_classes:
+            summary = ", ".join(
+                f"{name}={count}"
+                for name, count in sorted(self.__can_error_classes.items()))
+            lines.append(f"      error classes: {summary}")
         self.get_logger().info("\n".join(lines))
 
     def __format_bool(self, value):

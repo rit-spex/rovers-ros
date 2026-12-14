@@ -70,9 +70,16 @@ section. The `CAN errors` section listens on `can_err`, the raw SocketCAN
 error topic published by `can_comms`, and shows the total count plus the last
 five frames with their age. Each row is the full `describe_can_error` output:
 error classes, controller/protocol/location/transceiver detail, TX/RX error
-counters, and the raw ID and eight-byte payload. Errors are also logged
-immediately at warning level as they arrive, so a burst is not lost between
-one-second snapshots.
+counters, and the raw ID and eight-byte payload, with a remediation hint.
+Errors are also logged immediately at warning level as they arrive, so a
+burst is not lost between one-second snapshots.
+
+Every five seconds it also prints a passive **CAN bus map**: every expected
+RX message ID (arm and drivebase), whether it has ever been seen, its frame
+count, the age of the last frame, and a smoothed rate. IDs reported as
+`never` are the silent nodes; an ID whose age climbs while you are moving is
+a node that dropped off the bus. A per-class error tally follows the table.
+The map is read-only — it never transmits, so it cannot disturb the bus.
 
 Pass `-p joint_log_path:=/path/to/joints.csv` to stream every control cycle's
 measured and commanded joint angles to a CSV file.
