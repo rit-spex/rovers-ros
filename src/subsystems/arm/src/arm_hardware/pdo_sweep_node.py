@@ -4,11 +4,11 @@ Run it next to ``can_comms`` (``pdo_sweep_launch.xml`` does both). Every
 request is an SDO upload; the node never writes a target, controlword, or
 configuration, so it cannot move the arm or change the drives.
 
-Before the sweep it reads each drive's statusword and refuses to continue if
-a drive reports Operation Enabled, unless ``allow_while_enabled`` is set.
-Each request is retried on timeout, segmented uploads are reported instead
-of being mistaken for missing objects, and every row carries its response
-time. The final report includes a timeout/abort/segmented summary.
+It ignores the drive statusword and sweep regardless of drive state; read a
+drive's state separately if that matters. Each request is retried on timeout,
+segmented uploads are reported instead of being mistaken for missing
+objects, and every row carries its response time. The final report includes
+a timeout/abort/segmented summary.
 """
 
 import json
@@ -19,9 +19,8 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
-from std_msgs.msg import Bool
-from std_srvs.srv import Trigger
 from custom_interfaces.msg import Can
+from std_srvs.srv import Trigger
 
 from constants.CAN_constants import (
     Subsystems_Names,
@@ -31,7 +30,6 @@ from constants.can_encoding import TeensyCommunication
 from constants.status_codes import describe_statusword
 from helpers.arm_constants import (
     ArmJoint,
-    ARM_ENABLED_TOPIC,
     JOINT_MESSAGE_IDS,
 )
 
@@ -47,7 +45,6 @@ DEFAULT_RETRIES = 2
 # CiA 301 initiate-upload response: the object is larger than four bytes and
 # would need a segmented transfer, which this read-only sweep does not do.
 INITIATE_UPLOAD_RESPONSE = 0x41
-OPERATION_ENABLED_BIT = 0x0004
 
 # CiA 402 object names used when decoding a PDO mapping entry.
 PDO_OBJECT_NAMES = {
@@ -219,20 +216,16 @@ class PdoSweepNode(Node):
         super().__init__("pdo_sweep")
         self.declare_parameter("auto_sweep", True)
         self.declare_parameter("startup_delay_sec", 2.0)
-        self.declare_parameter("allow_while_enabled", False)
         self.declare_parameter("output_path", "")
         self.declare_parameter("step_sec", DEFAULT_STEP_SEC)
         self.declare_parameter("timeout_sec", DEFAULT_TIMEOUT_SEC)
         self.declare_parameter("retries", DEFAULT_RETRIES)
         self.declare_parameter("once", False)
 
-        self.__arm_enabled = False
         self.__results = {}
         self.__queue = []
         self.__pending = None
         self.__active = False
-        self.__phase = "idle"
-        self.__preflight = {}
         self.__stats = Counter()
         self.__auto_timer = None
         self.__last_send_at = 0.0
@@ -259,12 +252,6 @@ class PdoSweepNode(Node):
                     qos_profile=10,
                 )
 
-        self.create_subscription(
-            msg_type=Bool,
-            topic=ARM_ENABLED_TOPIC,
-            callback=self.__on_enabled_received,
-            qos_profile=10,
-        )
         self.create_service(Trigger, "~/sweep", self.__on_sweep)
         self.create_timer(SDO_TICK_SEC, self.__step)
 
@@ -296,10 +283,6 @@ class PdoSweepNode(Node):
         except Exception:
             return None
 
-    def __on_enabled_received(self, msg: Bool):
-        """Track whether the arm is enabled before starting a sweep."""
-        self.__arm_enabled = bool(msg.data)
-
     # ------------------------------------------------------------------
     # Sweep control
     # ------------------------------------------------------------------
@@ -322,7 +305,7 @@ class PdoSweepNode(Node):
         return response
 
     def __start_sweep(self):
-        """Start with a preflight statusword read unless it is waived."""
+        """Reset the sweep parameters and begin the object sweep."""
         if self.__active:
             return False, "a sweep is already running"
         self.__step_sec = max(
@@ -333,25 +316,11 @@ class PdoSweepNode(Node):
         self.__last_send_at = 0.0
         self.__stats = Counter()
         self.__pending = None
-
-        if bool(self.get_parameter("allow_while_enabled").value):
-            self.__begin_sweep()
-            return True, "sweep started"
-
-        self.__phase = "preflight"
-        self.__active = True
-        self.__preflight = {}
-        self.__queue = [
-            _Request("preflight", joint, 0x6041, 0, "statusword", False)
-            for joint in JOINT_MESSAGE_IDS
-        ]
-        self.get_logger().info(
-            "Checking drive state before the sweep (0x6041)")
-        return True, "preflight started"
+        self.__begin_sweep()
+        return True, "sweep started"
 
     def __begin_sweep(self):
-        """Queue the main object sweep."""
-        self.__phase = "sweep"
+        """Queue the object sweep."""
         self.__active = True
         self.__results = {joint: [] for joint in JOINT_MESSAGE_IDS}
         self.__queue = []
@@ -437,9 +406,6 @@ class PdoSweepNode(Node):
 
     def __record(self, request, value, note, elapsed):
         """Store one row and queue mapping entries when a count is read."""
-        if request.section == "preflight":
-            self.__preflight[request.joint] = value
-            return
         self.__results[request.joint].append(
             (request.section, request.label, value, note, elapsed))
         self.__stats[classify_note(note)] += 1
@@ -459,12 +425,8 @@ class PdoSweepNode(Node):
     # ------------------------------------------------------------------
 
     def __finish(self):
-        """Evaluate the preflight, or print and optionally exit."""
-        if self.__phase == "preflight":
-            self.__finish_preflight()
-            return
+        """Print the report and optionally exit."""
         self.__active = False
-        self.__phase = "idle"
         lines = []
         for joint in JOINT_MESSAGE_IDS:
             lines.extend(self.__format_joint(joint))
@@ -479,30 +441,6 @@ class PdoSweepNode(Node):
         if bool(self.get_parameter("once").value):
             self.get_logger().info("Exiting after the sweep (once:=true)")
             rclpy.shutdown()
-
-    def __finish_preflight(self):
-        """Refuse the sweep when a drive is already operation enabled."""
-        self.__active = False
-        self.__phase = "idle"
-        enabled = [
-            joint.name for joint, status in self.__preflight.items()
-            if isinstance(status, int) and status & OPERATION_ENABLED_BIT]
-        missing = [
-            joint.name for joint, status in self.__preflight.items()
-            if status is None]
-        if enabled:
-            self.get_logger().error(
-                f"Refusing to sweep: Operation Enabled on "
-                f"{', '.join(enabled)}. Disable the arm or set "
-                f"allow_while_enabled:=true")
-            if bool(self.get_parameter("once").value):
-                self.get_logger().info("Exiting after the preflight")
-                rclpy.shutdown()
-            return
-        if missing:
-            self.get_logger().warning(
-                f"No statusword from {', '.join(missing)}; continuing")
-        self.__begin_sweep()
 
     def __format_joint(self, joint):
         """Format every row collected for one joint."""

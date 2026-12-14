@@ -111,17 +111,16 @@ For each OpenCAN joint (node IDs 1/2/3 for base/shoulder/elbow) it reports:
   `0x1600`-`0x1602`, `0x1A00`-`0x1A02`, plus `0x1005`-`0x1007`, `0x1014`,
   `0x1017`. Mapping entries are decoded into object names.
 
-Before the object sweep it reads each drive's `0x6041` statusword and refuses
-to continue if a drive reports Operation Enabled, unless
-`allow_while_enabled:=true`. Each request is retried on timeout, segmented
-uploads (`0x41`) are reported as unsupported instead of missing, and every
-row shows its response time. The report ends with an answered / timeout /
-abort / segmented summary.
+The sweep ignores drive state and runs even when the drives report Operation
+Enabled; it does not read or gate on the statusword fault/operation bits.
+Each request is retried on timeout, segmented uploads (`0x41`) are reported
+as unsupported instead of missing, and every row shows its response time.
+The report ends with an answered / timeout / abort / segmented summary.
 
 Parameters: `auto_sweep` (default true), `startup_delay_sec`,
-`allow_while_enabled` (default false), `step_sec` (default 0.05),
-`timeout_sec` (default 0.5), `retries` (default 2, timeouts only), `once`
-(exit after the sweep finishes), and `output_path` for a JSON copy.
+`step_sec` (default 0.05), `timeout_sec` (default 0.5),
+`retries` (default 2, timeouts only), `once` (exit after the sweep
+finishes), and `output_path` for a JSON copy.
 
 Limitation: this reads PDO *configuration* over SDO. Live PDO frames
 (`0x181`/`0x201` and heartbeats) are not shown because `can_comms` forwards
