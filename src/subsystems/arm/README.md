@@ -24,8 +24,12 @@ src/subsystems/arm/
 ├── src/
 │   ├── helpers/
 │   │   ├── arm_constants.py          # shared joints, topics, limits, CAN maps
+│   │   ├── calibration.py            # calibration mode selection helpers
+│   │   ├── gravity.py                # rigid-body gravity torque model
 │   │   └── kinematics/               # FK/IK model and numerical solver
 │   ├── arm_camera/                   # shell
+│   ├── arm_calibration/              # scripted gravity-model calibration
+│   ├── arm_cobot/                    # compliant manual guidance
 │   ├── arm_teleop/                   # SpaceMouse normalization
 │   ├── arm_typing/                   # shell
 │   ├── arm_master/                   # ownership, readiness, pose arbitration
@@ -38,6 +42,8 @@ src/subsystems/arm/
 │   │   ├── open_can_handler.py       # CiA 402 SDO handling
 │   │   └── arm_simulated_teensy_node.py  # opt-in wrist/gripper stand-in
 │   └── arm_sniffer/                  # read-only diagnostics
+├── config/gravity_model.yaml         # gravity model seed / calibrated fit
+├── tools/tune_gravity.py             # offline gravity fit from sniffer CSV
 └── test/
 ```
 
@@ -55,7 +61,9 @@ src/subsystems/arm/
 | `arm_safety_limits_node` | implemented | Validates master state and is the sole writer of the five arm targets |
 | `arm_action_driver_node` | implemented | Homing, flips, zenith, guide, and the resting collapse/restore sequence |
 | `arm_master_node` | implemented | Control ownership, readiness, arm state, and authorized pose stream |
-| `arm_sniffer_node` | implemented (debug) | Read-only joint and state snapshot printer |
+| `arm_cobot_node` | implemented | Compliant manual guidance (position admittance) |
+| `arm_calibration_node` | implemented (tool) | Scripted static poses for gravity-model calibration |
+| `arm_sniffer_node` | implemented (debug) | Read-only joint, torque, and state snapshot printer |
 
 ## `arm_sniffer_node`
 
@@ -323,6 +331,44 @@ moves at `GRIPPER_JOG_RATE` (30 deg/s) and stops after
 stream cannot leave the gripper creeping. Up opens toward 0 rad; down closes
 toward 90 degrees. The node tracks the measured angle whenever it is not
 jogging.
+
+## Co-bot mode and gravity calibration
+
+`arm_cobot_node` compares measured OpenCAN torque against the calibrated
+gravity model and moves the base, shoulder, and elbow in the direction of the
+residual external torque. The wrist joints hold their measured angle. Toggle
+it with the basestation `cobot` command. The installed `config/gravity_model.yaml`
+is a CAD seed; co-bot refuses to activate with it unless
+`allow_seed_model:=true` is set.
+
+The default gripper mass assumption in `helpers/gravity.py` is **1.0 kg**
+(wrist mass 0.55 kg, total tool group 1.55 kg) until a wrist/tool calibration
+run measures it.
+
+Run a calibration session with the sniffer CSV and calibration sequencer:
+
+```bash
+ros2 run arm arm_sniffer_node \
+    --ros-args -p joint_log_path:=/tmp/arm_calibration.csv
+
+# End effector off: skip wrist calibration (wrist bend held at 0 deg).
+ros2 run arm arm_calibration_node --ros-args -p end_effector:=off
+
+# End effector on: full grid including wrist bend for the tool group.
+ros2 run arm arm_calibration_node --ros-args -p end_effector:=on
+
+python3 src/subsystems/arm/tools/tune_gravity.py \
+    /tmp/arm_calibration.csv \
+    --output src/subsystems/arm/config/gravity_model.yaml
+```
+
+The calibration node writes the selected mode to
+`/tmp/arm_calibration_mode`; `tune_gravity.py` reads it automatically. With
+`end_effector:=off` the wrist-bend pose is fixed at 0 and the tool group
+scale is held at its seed value while the upper-arm/forearm groups and biases
+are fitted. With `end_effector:=on` the grid varies wrist bend (-30/0/30 deg)
+so the wrist/tool group can be fitted separately. Override a mismatched CSV
+with `--end-effector on|off`.
 
 ## `arm_master_node`
 

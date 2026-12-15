@@ -73,6 +73,9 @@ ARM_STATE_COMMANDS = {
     "gripper_up": "gripper_up",
     "gripper_down": "gripper_down",
     "solenoid_strike": "fire_solenoid",
+    "cobot": "cobot",
+    "typing": "typing",
+    "calibration": "calibration",
 }
 
 # Actions that repeat while the key is held.

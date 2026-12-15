@@ -3,10 +3,15 @@
 import pytest
 from std_msgs.msg import Bool
 
-from arm_hardware.arm_hardware_node import ArmHardwareNode
+from arm_hardware.arm_hardware_node import (
+    ArmHardwareNode,
+    CURRENT_POLL_CYCLES,
+)
+from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
 from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
+from constants.can_encoding import TeensyCommunication
 from constants.can_frames import build_can_frame
-from helpers.arm_constants import ArmJoint
+from helpers.arm_constants import ArmJoint, PRIMARY_ARM_JOINTS
 
 
 class _Logger:
@@ -302,3 +307,122 @@ def test_non_finite_target_is_rejected_before_the_envelope_check():
         dummy, ArmJoint.BASE, float("nan"))
 
     assert dummy.published == []
+
+
+# ---------------------------------------------------------------------------
+# Torque and motor-current telemetry
+# ---------------------------------------------------------------------------
+
+def _reply(message_type, object_index, value, size, subindex=0):
+    """Build a drive-to-host SDO upload response from the READ template."""
+    template = TEENSY_CAN_MESSAGES[CAN_MESSAGE_IDS.READ_BASE]
+    message = type(template)(
+        id=template.id,
+        name=template.name,
+        subsystem=template.subsystem,
+        signals={
+            name: type(signal)(signal.type, signal.default_value)
+            for name, signal in template.signals.items()
+        },
+        isforJetson=template.isforJetson,
+    )
+    lsb, msb = OPEN_CAN.index_bytes(object_index)
+    message.signals["MESSAGE_TYPE"].set_value(message_type)
+    message.signals["OPCODE_LSB"].set_value(lsb)
+    message.signals["OPCODE_MSB"].set_value(msb)
+    message.signals["EMPTY"].set_value(subindex)
+    for byte in range(size):
+        message.signals[f"DATA{byte + 1}"].set_value(
+            (value >> (8 * byte)) & 0xFF)
+    return message
+
+
+def _telemetry_dummy():
+    """Build a dummy wired to a real handler and the feedback publishers."""
+    dummy = _Dummy()
+    dummy._ArmHardwareNode__open_can = OpenCanHandler(dummy)
+    dummy._ArmHardwareNode__angle_publishers = {
+        motor_idx: _Publisher() for motor_idx in ArmJoint}
+    dummy._ArmHardwareNode__velocity_publishers = {
+        motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__torque_publishers = {
+        motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy._ArmHardwareNode__current_publishers = {
+        motor_idx: _Publisher() for motor_idx in PRIMARY_ARM_JOINTS}
+    dummy.decode_can_packet = TeensyCommunication.decode_can_packet
+    return dummy
+
+
+def _deliver(dummy, message):
+    packet = TeensyCommunication.encode_can_message(message)
+    ArmHardwareNode._ArmHardwareNode__on_new_CAN_message_received(
+        dummy, packet)
+
+
+def test_torque_response_is_published_not_decoded_as_angle():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_2,
+        OPEN_CAN.OBJECT.TORQUE_ACTUAL,
+        -250,
+        2,
+    )
+
+    _deliver(dummy, message)
+
+    publishers = dummy._ArmHardwareNode__torque_publishers
+    assert publishers[ArmJoint.BASE].values == [-250.0]
+    angles = dummy._ArmHardwareNode__angle_publishers
+    assert angles[ArmJoint.BASE].values == []
+
+
+def test_motor_current_response_is_published_on_its_own_topic():
+    dummy = _telemetry_dummy()
+    message = _reply(
+        OPEN_CAN.MESSAGE_TYPE.READ_2,
+        OPEN_CAN.OBJECT.CURRENT_ACTUAL,
+        600,
+        2,
+    )
+
+    _deliver(dummy, message)
+
+    publishers = dummy._ArmHardwareNode__current_publishers
+    assert publishers[ArmJoint.BASE].values == [600.0]
+    torque = dummy._ArmHardwareNode__torque_publishers
+    assert torque[ArmJoint.BASE].values == []
+    angles = dummy._ArmHardwareNode__angle_publishers
+    assert angles[ArmJoint.BASE].values == []
+
+
+class _PollingOpenCan:
+    def __init__(self):
+        self.calls = []
+
+    def request_positions(self):
+        self.calls.append("positions")
+
+    def request_torque(self):
+        self.calls.append("torque")
+
+    def request_current(self):
+        self.calls.append("current")
+
+    def request_velocity(self, motor_idx):
+        self.calls.append("velocity")
+
+
+def test_request_polls_torque_every_cycle_and_current_slower():
+    dummy = _Dummy()
+    dummy._ArmHardwareNode__open_can = _PollingOpenCan()
+    dummy._ArmHardwareNode__feedback_refresh_counter = 0
+    dummy._ArmHardwareNode__current_poll_counter = 0
+    dummy._ArmHardwareNode__velocity_toggle = False
+
+    for _ in range(CURRENT_POLL_CYCLES):
+        ArmHardwareNode.request_position(dummy)
+
+    calls = dummy._ArmHardwareNode__open_can.calls
+    assert calls.count("positions") == CURRENT_POLL_CYCLES
+    assert calls.count("torque") == CURRENT_POLL_CYCLES
+    assert calls.count("current") == 1

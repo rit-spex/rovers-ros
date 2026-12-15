@@ -123,12 +123,17 @@ from helpers.arm_constants import (
     ARM_LOCKED_JOINTS_TOPIC,
     ARM_PLANAR_TOPIC,
     ARM_POSE_SOURCE_ACTION_DRIVER,
+    ARM_POSE_SOURCE_CALIBRATION,
+    ARM_POSE_SOURCE_COBOT,
     ARM_POSE_SOURCE_ROUTE_PLANNER,
     ARM_READY_TOPIC,
     ARM_RESTING_TOPIC,
     ARM_TORQUE_ENABLED_TOPIC,
     ARM_TORQUE_STATE_TOPIC,
     ARM_ZENITH_TOPIC,
+    CALIBRATION_TOGGLE_COMMAND,
+    COBOT_TOGGLE_COMMAND,
+    TYPING_TOGGLE_COMMAND,
     ArmControlSource,
     ArmJoint,
     ArmLimitMode,
@@ -141,6 +146,7 @@ from helpers.arm_constants import (
     GATE_LOCK_COMMAND_PREFIX,
     JOINT_CURRENT_TOPICS,
     POSE_TIMEOUT_SEC,
+    TELEOP_STOP_EPSILON,
     TELEOP_VELOCITY_TOPIC,
     VELOCITY_TOPIC,
     ZENITH_ANGLE_TOL,
@@ -180,6 +186,13 @@ PLANNER_CONTROL_SOURCES = frozenset({
     ArmControlSource.AUTO,
     ArmControlSource.TYPING,
 })
+COBOT_CONTROL_SOURCES = frozenset({ArmControlSource.COBOT})
+CALIBRATION_CONTROL_SOURCES = frozenset({ArmControlSource.CALIBRATION})
+REQUESTABLE_CONTROL_SOURCES = (
+    PLANNER_CONTROL_SOURCES
+    | COBOT_CONTROL_SOURCES
+    | CALIBRATION_CONTROL_SOURCES
+)
 
 
 class JointReadiness:
@@ -234,8 +247,13 @@ class ArmMasterNode(Node):
         self.__planner_at = 0.0
         self.__action_pose = None
         self.__action_at = 0.0
+        self.__cobot_pose = None
+        self.__cobot_at = 0.0
+        self.__calibration_pose = None
+        self.__calibration_at = 0.0
         self.__torque_request = True
         self.__last_authorized_pose = None
+        self.__last_pose_publish_at = 0.0
         self.__resting_cancel_sent = False
         self.__held_resting_mode = False
         self.__zenith_region = False
@@ -337,6 +355,8 @@ class ArmMasterNode(Node):
                 self.__held_resting_mode = True
             self.__planner_pose = None
             self.__action_pose = None
+            self.__cobot_pose = None
+            self.__calibration_pose = None
             self.__action_state = ACTION_ACTIVE_IDLE
             # If an action owned the arm, it no longer does.
             self.__publish_handover_stop()
@@ -377,7 +397,7 @@ class ArmMasterNode(Node):
         current = self.__control_source
         if request == ArmControlSource.NONE:
             return ArmControlSource.NONE, True, "control released"
-        if request not in PLANNER_CONTROL_SOURCES:
+        if request not in REQUESTABLE_CONTROL_SOURCES:
             return current, False, "unknown control request"
         if self.__estop:
             return current, False, "e-stop active"
@@ -399,9 +419,13 @@ class ArmMasterNode(Node):
         if source == self.__control_source:
             return
         self.__control_source = source
-        # Stale planner intent must not carry into the new owner's window.
+        # Stale producer intent must not carry into the new owner's window.
         self.__planner_pose = None
         self.__planner_at = 0.0
+        self.__cobot_pose = None
+        self.__cobot_at = 0.0
+        self.__calibration_pose = None
+        self.__calibration_at = 0.0
         self.__publish_handover_stop()
         if (source != ArmControlSource.NONE
                 and self.__action_state != ACTION_ACTIVE_IDLE):
@@ -411,13 +435,81 @@ class ArmMasterNode(Node):
                 String(data=ARM_ACTION_CANCEL_COMMAND))
         self.get_logger().info(f"Requested control source: {source.name}")
 
+    def __toggle_cobot(self):
+        """Toggle between TELEOP and COBOT ownership."""
+        if self.__control_source == ArmControlSource.COBOT:
+            target = ArmControlSource.TELEOP
+        elif self.__ready and not self.__estop:
+            target = ArmControlSource.COBOT
+        else:
+            self.get_logger().warning(
+                "Co-bot toggle rejected: arm not ready")
+            return
+        self.__on_control_request(UInt8(data=int(target)))
+
+    def __toggle_typing(self):
+        """Toggle automatic-typing ownership."""
+        if self.__effective_control_source() == ArmControlSource.TYPING:
+            target = ArmControlSource.TELEOP
+        else:
+            target = ArmControlSource.TYPING
+        self.__on_control_request(UInt8(data=int(target)))
+
     def __on_teleop_velocity(self, msg: Velocity):
-        """Forward teleop only while teleop owns a ready arm."""
+        """Forward teleop and let an active stick take ownership.
+
+        Teleop is the operator's direct manual input, so any real
+        deflection preempts the other motion owners.  That includes the
+        action driver, co-bot, calibration, typing, and auto.  A zero
+        sample is idle input and changes no ownership, but it must still
+        reach the planner while teleop owns the arm.  Dropping it there
+        makes the planner coast on its last nonzero velocity until the
+        staleness timeout, which shows up as a multi-second stop.
+        """
         if self.__estop or not self.__ready:
             return
-        if self.__effective_control_source() != ArmControlSource.TELEOP:
+        if self.__teleop_has_motion(msg):
+            self.__claim_teleop_priority()
+        if self.__control_source == ArmControlSource.TELEOP:
+            self.__velocity_publisher.publish(msg)
+
+    @staticmethod
+    def __teleop_has_motion(msg):
+        """Return True when any teleop axis exceeds the stop deadband."""
+        return any(
+            abs(float(value)) > TELEOP_STOP_EPSILON
+            for value in (
+                msg.linear_x,
+                msg.linear_y,
+                msg.linear_z,
+                msg.angular_x,
+                msg.angular_y,
+                msg.angular_z,
+            )
+        )
+
+    def __claim_teleop_priority(self):
+        """Make teleop the owner and stop every other motion source.
+
+        Teleop is the manual override.  It must not need a separate control
+        request: the act of moving the stick is the request.  An active
+        action is cancelled explicitly; co-bot and calibration stop when
+        they see the control-source change.
+        """
+        if self.__effective_control_source() == ArmControlSource.TELEOP:
             return
-        self.__velocity_publisher.publish(msg)
+        self.__control_source = ArmControlSource.TELEOP
+        self.__planner_pose = None
+        self.__planner_at = 0.0
+        self.__cobot_pose = None
+        self.__cobot_at = 0.0
+        self.__calibration_pose = None
+        self.__calibration_at = 0.0
+        if self.__action_state != ACTION_ACTIVE_IDLE:
+            self.__action_cancel_publisher.publish(
+                String(data=ARM_ACTION_CANCEL_COMMAND))
+        self.__publish_handover_stop()
+        self.get_logger().info("Teleop preempted arm control")
 
     def __on_producer_pose_received(self, msg: ArmJointsPose):
         """Latch one producer pose under the source it stamped."""
@@ -426,13 +518,21 @@ class ArmMasterNode(Node):
         source = msg.source.strip().lower()
         if source not in (
                 ARM_POSE_SOURCE_ROUTE_PLANNER,
-                ARM_POSE_SOURCE_ACTION_DRIVER):
+                ARM_POSE_SOURCE_ACTION_DRIVER,
+                ARM_POSE_SOURCE_COBOT,
+                ARM_POSE_SOURCE_CALIBRATION):
             self.get_logger().warning(
                 f"Ignoring pose with unknown source '{msg.source}'")
             return
         effective = self.__effective_control_source()
         if source == ARM_POSE_SOURCE_ROUTE_PLANNER:
             if effective not in PLANNER_CONTROL_SOURCES:
+                return
+        elif source == ARM_POSE_SOURCE_COBOT:
+            if effective not in COBOT_CONTROL_SOURCES:
+                return
+        elif source == ARM_POSE_SOURCE_CALIBRATION:
+            if effective not in CALIBRATION_CONTROL_SOURCES:
                 return
         elif effective != ArmControlSource.ACTION_DRIVER:
             return
@@ -445,9 +545,33 @@ class ArmMasterNode(Node):
         if source == ARM_POSE_SOURCE_ROUTE_PLANNER:
             self.__planner_pose = pose
             self.__planner_at = now
+        elif source == ARM_POSE_SOURCE_COBOT:
+            self.__cobot_pose = pose
+            self.__cobot_at = now
+        elif source == ARM_POSE_SOURCE_CALIBRATION:
+            self.__calibration_pose = pose
+            self.__calibration_at = now
         else:
             self.__action_pose = pose
             self.__action_at = now
+
+        # Forward the new pose now instead of waiting for the next control
+        # tick.  The timer still refreshes an otherwise quiet stream, so
+        # safety's freshness window is never the thing that adds latency.
+        if self.__estop or not self.__ready:
+            return
+        authorized, speed, authorized_source = self.__authorized_pose(now)
+        if authorized is None or authorized_source != source:
+            return
+        self.__publish_pose(
+            authorized, speed, authorized_source, self.__current_state())
+
+    def __publish_pose(self, pose, speed, source, state):
+        """Publish one authorized pose and note when it was sent."""
+        self.__last_authorized_pose = (list(pose), float(speed), source)
+        self.__last_pose_publish_at = time.monotonic()
+        self.__pose_publisher.publish(
+            self.__make_request(pose, speed, source, state))
 
     def __read_pose(self, msg):
         """Return ``(five joint angles, requested speed)`` from a pose."""
@@ -487,10 +611,14 @@ class ArmMasterNode(Node):
         self.__action_state_at = time.monotonic()
         if (value != ACTION_ACTIVE_IDLE
                 and previous_action == ACTION_ACTIVE_IDLE):
-            # An action takes ownership; do not let a planner pose latched
+            # An action takes ownership; do not let a producer pose latched
             # just before the handover become fresh again when it ends.
             self.__planner_pose = None
             self.__planner_at = 0.0
+            self.__cobot_pose = None
+            self.__cobot_at = 0.0
+            self.__calibration_pose = None
+            self.__calibration_at = 0.0
         if value == ACTION_ACTIVE_IDLE \
                 and previous_action == ACTION_ACTIVE_RESTING:
             # The restore ends in the crouch pose, which is not inside the
@@ -516,6 +644,16 @@ class ArmMasterNode(Node):
         """Route one semantic arm command to its owning handler."""
         command = msg.data.strip()
         if not command:
+            return
+        if command == COBOT_TOGGLE_COMMAND:
+            self.__toggle_cobot()
+            return
+        if command == TYPING_TOGGLE_COMMAND:
+            self.__toggle_typing()
+            return
+        if command == CALIBRATION_TOGGLE_COMMAND:
+            # The calibration tool owns this command and its own start/stop
+            # state; the master only routes the shared command topic.
             return
         if is_gate_command(command):
             self.__handle_gate_command(command)
@@ -777,17 +915,21 @@ class ArmMasterNode(Node):
             self.__resting_cancel_sent = False
 
         pose, speed, source = (None, 0.0, None)
+        now = time.monotonic()
         if ready:
-            pose, speed, source = self.__authorized_pose(time.monotonic())
+            pose, speed, source = self.__authorized_pose(now)
         state = self.__current_state()
         self.__publish_policy_state(state)
         self.__publish_hardware_levels()
         self.__publish_action_admit()
         if pose is None:
             return
-        self.__last_authorized_pose = (list(pose), float(speed), source)
-        self.__pose_publisher.publish(
-            self.__make_request(pose, speed, source, state))
+        # A new producer pose is sent from its subscription callback.  This
+        # tick only fills the gap when the producer has been quiet for more
+        # than a cycle, so a one-shot producer still keeps safety's pose
+        # stream fresh without doubling the stream.
+        if now - self.__last_pose_publish_at >= DT * 1.5:
+            self.__publish_pose(pose, speed, source, state)
 
     def __authorized_pose(self, now):
         """Return ``(angles, speed, source)``, or all-None when idle."""
@@ -796,8 +938,19 @@ class ArmMasterNode(Node):
                 and now - self.__action_at <= POSE_TIMEOUT_SEC):
             angles, speed = self.__action_pose
             return angles, speed, ARM_POSE_SOURCE_ACTION_DRIVER
+        effective = self.__effective_control_source()
+        if (effective in COBOT_CONTROL_SOURCES
+                and self.__cobot_pose is not None
+                and now - self.__cobot_at <= POSE_TIMEOUT_SEC):
+            angles, speed = self.__cobot_pose
+            return angles, speed, ARM_POSE_SOURCE_COBOT
+        if (effective in CALIBRATION_CONTROL_SOURCES
+                and self.__calibration_pose is not None
+                and now - self.__calibration_at <= POSE_TIMEOUT_SEC):
+            angles, speed = self.__calibration_pose
+            return angles, speed, ARM_POSE_SOURCE_CALIBRATION
         planner_fresh = (
-            self.__effective_control_source() in PLANNER_CONTROL_SOURCES
+            effective in PLANNER_CONTROL_SOURCES
             and self.__planner_pose is not None
             and now - self.__planner_at <= POSE_TIMEOUT_SEC)
         if planner_fresh:

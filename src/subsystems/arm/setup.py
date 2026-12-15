@@ -19,6 +19,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name, ['launch/' + package_name + '_launch.xml',
                                    'launch/pdo_sweep_launch.xml']),
+        ('share/' + package_name + '/config', ['config/gravity_model.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -46,6 +47,9 @@ setup(
             'arm_simulated_teensy_node = '
             'arm_hardware.arm_simulated_teensy_node:main',
             'arm_sniffer_node = arm_sniffer.arm_sniffer_node:main',
+            'arm_cobot_node = arm_cobot.arm_cobot_node:main',
+            'arm_calibration_node = '
+            'arm_calibration.arm_calibration_node:main',
         ],
     },
 )
