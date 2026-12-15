@@ -37,7 +37,7 @@ controller recovers from bus-off on its own.
 
 ## Periodic report
 
-Every 10 s the node publishes a `std_msgs/String` on `can_report` (and logs
+Every 15 s the node publishes a `std_msgs/String` on `can_report` (and logs
 the same line at info so it appears in the terminal) with the window error
 count and per-class counts, the ignored `0x088` count, lifetime error and
 class totals, the fatal count, the number of `can0` resets, and the last

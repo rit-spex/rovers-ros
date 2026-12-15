@@ -522,7 +522,7 @@ RESTING_MOVE_ANG_VEL = math.radians(4.0)
 RESTING_PUSH_RATE = math.radians(2.0)
 RESTING_MOVE_TIMEOUT_SEC = 240.0
 
-RESTING_PUSH_MARGIN = math.radians(5.0)
+RESTING_PUSH_MARGIN = math.radians(10.0)
 RESTING_EXPECTED_SHOULDER_STALL = math.radians(-10.0)
 RESTING_EXPECTED_ELBOW_STALL = math.radians(160.0)
 RESTING_SHOULDER_PUSH = (
@@ -725,17 +725,17 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # [rad/s^2] and convert to encoder pulses/s^2 with each motor's ticks_per_rad.
 # The old 1.5/2.0 ramps were faster than the host's write-path acceleration
 # ceiling (SAFETY_MAX_ACCEL_RAD_S2), so the drive re-planned hard on every
-# 20 Hz target and the motion visibly jittered.  The elbow is softer than
-# the stable-arm-6 profile because it still jittered at 0.45 rad/s^2.
+# 20 Hz target and the motion visibly jittered.  Both the shoulder and the
+# elbow are softer than the stable-arm-6 profile because they still jittered.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
-MOTOR_PROFILE_ACCEL_RAD_S2 = (0.8, 0.35, 0.25)
-MOTOR_PROFILE_DECEL_RAD_S2 = (1.0, 0.45, 0.35)
+MOTOR_PROFILE_ACCEL_RAD_S2 = (0.8, 0.2, 0.25)
+MOTOR_PROFILE_DECEL_RAD_S2 = (1.0, 0.3, 0.35)
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
-MOTOR_MAX_ACCEL_RAD_S2 = (0.8, 0.4, 0.3)
-MOTOR_MAX_DECEL_RAD_S2 = (1.0, 0.5, 0.4)
-# Fraction of each motor's rated profile velocity.  The elbow is capped at
-# 0.4 (about 15 deg/s at 500 RPM / 80:1).
-MOTOR_PROFILE_VELOCITY_SCALE = (1.0, 0.6, 0.4)
+MOTOR_MAX_ACCEL_RAD_S2 = (0.8, 0.25, 0.3)
+MOTOR_MAX_DECEL_RAD_S2 = (1.0, 0.35, 0.4)
+# Fraction of each motor's rated profile velocity.  The shoulder and elbow
+# are capped at 0.5 and 0.4 respectively (about 7.5 and 15 deg/s).
+MOTOR_PROFILE_VELOCITY_SCALE = (1.0, 0.5, 0.4)
 
 
 def angle_limits(motor_idx: ArmJoint) -> tuple[float, float]:
