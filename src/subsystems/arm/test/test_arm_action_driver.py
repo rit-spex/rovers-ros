@@ -765,3 +765,43 @@ def test_flip_from_a_side_octant_does_not_require_planar():
     _send(node, "flip")
 
     assert node.active == ACTION_ACTIVE_FLIPPING
+
+
+def test_resting_abort_uses_motor_name_and_exact_values():
+    controller = RestingController()
+    controller.begin_collapse()
+    controller.phase = controller.PHASE_PUSH_SHOULDER
+    controller._push_joint = int(ArmJoint.SHOULDER)
+    controller._push_start_angle = math.radians(60.0)
+    controller._push_target = math.radians(-20.0)
+    controller._reference = [0.0] * 5
+    controller._push_elapsed = 1.0
+
+    controller.update(
+        [0.0, math.radians(-23.0), 0.0, 0.0, 0.0],
+        feedback_fresh=True, enabled=True)
+
+    assert "shoulder (joint 1)" in controller.error
+    assert "-23.00 deg" in controller.error
+    assert "-20.00 deg" in controller.error
+    assert "reached push target" in controller.error
+
+
+def test_resting_limit_abort_includes_name_and_limits():
+    controller = RestingController()
+    controller.begin_collapse()
+    controller.phase = controller.PHASE_PUSH_SHOULDER
+    controller._push_joint = int(ArmJoint.SHOULDER)
+    controller._push_start_angle = math.radians(60.0)
+    controller._push_target = math.radians(-30.0)
+    controller._reference = [0.0] * 5
+    controller._push_elapsed = 1.0
+
+    controller.update(
+        [0.0, math.radians(-23.0), 0.0, 0.0, 0.0],
+        feedback_fresh=True, enabled=True)
+
+    assert "shoulder (joint 1)" in controller.error
+    assert "reached resting limit" in controller.error
+    assert "-23.00 deg, 178.00 deg" in controller.error
+    assert "push_target=-30.00 deg" in controller.error

@@ -130,7 +130,8 @@ class MoveController:
         if index is not None:
             if not mask[index]:
                 host.reject(
-                    f"{config.name} blocked: joint {index} is locked")
+                    f"{config.name} blocked: joint "
+                    f"{ARM_JOINT_NAMES[index]} ({index}) is locked")
                 return
             hold = [float(angle) for angle in host.measured]
             mask = [position == index for position in range(len(mask))]
@@ -190,7 +191,8 @@ class MoveController:
         elif resumed:
             host.get_logger().info(f"{config.name} resumed")
         elif index is not None:
-            host.get_logger().info(f"{config.name} joint {index}")
+            host.get_logger().info(
+                f"{config.name} joint {ARM_JOINT_NAMES[index]} ({index})")
         else:
             host.get_logger().info(f"{config.name} started")
 

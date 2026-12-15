@@ -16,6 +16,7 @@ import math
 
 from helpers.angles import wrap2pi
 from helpers.arm_constants import (
+    ARM_JOINT_NAMES,
     DT,
     ELBOW,
     RESTING_BACKOFF_ANGLE,
@@ -27,6 +28,7 @@ from helpers.arm_constants import (
     RESTING_PUSH_ARRIVE_TOL,
     RESTING_PUSH_RATE,
     RESTING_PUSH_TIMEOUT_SEC,
+    RESTING_FEEDBACK_TIMEOUT_SEC,
     RESTING_SHOULDER_PUSH,
     RESTING_STALL_MOVE_EPS,
     RESTING_STALL_WINDOW_SEC,
@@ -63,6 +65,18 @@ def _joint_decel(index):
     """Return the shared braking ceiling for a joint index."""
     return float(SAFETY_MAX_DECEL_RAD_S2[
         min(index, len(SAFETY_MAX_DECEL_RAD_S2) - 1)])
+
+
+def joint_label(index):
+    """Return a human-readable motor name and joint index."""
+    if 0 <= int(index) < len(ARM_JOINT_NAMES):
+        return f"{ARM_JOINT_NAMES[int(index)]} (joint {int(index)})"
+    return f"unknown joint {index}"
+
+
+def format_deg(radians):
+    """Format an angle in degrees with two decimal places."""
+    return f"{math.degrees(float(radians)):.2f} deg"
 
 
 class RestingController:
@@ -208,19 +222,26 @@ class RestingController:
             return None, None, events
 
         if not enabled:
-            self.abort("Resting aborted: arm disabled")
+            self.abort(
+                f"Resting aborted: arm disabled during phase {self.phase}")
             return None, None, ["abort:" + self.error]
 
         if self.phase in (self.PHASE_CROUCH, self.PHASE_MOVE_OUT):
             if not self._all_fresh(feedback_fresh, 3):
-                self.abort("Resting aborted: position feedback lost")
+                self.abort(
+                    f"Resting aborted: position feedback lost during "
+                    f"{self.phase} (required: base, shoulder, elbow; "
+                    f"timeout={RESTING_FEEDBACK_TIMEOUT_SEC:.2f} s)")
                 return None, None, ["abort:" + self.error]
 
         if self.phase in self._PUSH_PHASES or self.phase in (
                 self.PHASE_BACKOFF_SHOULDER, self.PHASE_BACKOFF_ELBOW):
             if self._push_joint is not None and not self._is_fresh(
                     feedback_fresh, self._push_joint):
-                self.abort("Resting aborted: position feedback lost")
+                self.abort(
+                    f"Resting aborted: position feedback lost during "
+                    f"{self.phase} for {joint_label(self._push_joint)} "
+                    f"(timeout={RESTING_FEEDBACK_TIMEOUT_SEC:.2f} s)")
                 return None, None, ["abort:" + self.error]
 
         if self.phase in (self.PHASE_CROUCH, self.PHASE_MOVE_OUT):
@@ -293,34 +314,63 @@ class RestingController:
 
         if self._push_elapsed >= RESTING_START_GRACE_SEC:
             progress = abs(measured - self._push_start_angle)
+            signed_progress = (
+                measured - self._push_start_angle) * direction
             if progress < RESTING_STALL_MOVE_EPS:
                 self.abort(
-                    "Resting aborted: no motion during the start grace "
-                    f"(joint {joint} may be disabled or feedback is dead)")
+                    f"Resting aborted [{joint_label(joint)}]: no motion "
+                    f"during start grace ({RESTING_START_GRACE_SEC:.2f} s); "
+                    f"start={format_deg(self._push_start_angle)}, "
+                    f"measured={format_deg(measured)}, "
+                    f"moved={format_deg(progress)} < "
+                    f"{format_deg(RESTING_STALL_MOVE_EPS)}, "
+                    f"target={format_deg(self._push_target)} "
+                    "(motor disabled or feedback dead?)")
                 return None, None, ["abort:" + self.error]
-            if (measured - self._push_start_angle) * direction < \
-                    -RESTING_STALL_MOVE_EPS:
+            if signed_progress < -RESTING_STALL_MOVE_EPS:
                 self.abort(
-                    "Resting aborted: joint moved the wrong direction "
-                    "during the start grace")
+                    f"Resting aborted [{joint_label(joint)}]: moved wrong "
+                    f"direction during start grace; "
+                    f"start={format_deg(self._push_start_angle)}, "
+                    f"measured={format_deg(measured)}, "
+                    f"progress={format_deg(signed_progress)}, "
+                    f"target={format_deg(self._push_target)} "
+                    f"(expected direction {int(direction):+d})")
                 return None, None, ["abort:" + self.error]
 
             if self._push_elapsed >= RESTING_PUSH_TIMEOUT_SEC:
                 self.abort(
-                    f"Resting aborted: push timeout on joint {joint}")
+                    f"Resting aborted [{joint_label(joint)}]: push timeout "
+                    f"after {self._push_elapsed:.2f} s "
+                    f"(limit {RESTING_PUSH_TIMEOUT_SEC:.2f} s); "
+                    f"start={format_deg(self._push_start_angle)}, "
+                    f"measured={format_deg(measured)}, "
+                    f"target={format_deg(self._push_target)}")
                 return None, None, ["abort:" + self.error]
 
-            if abs(self._push_target - measured) <= RESTING_PUSH_ARRIVE_TOL:
+            reached_target = (
+                (measured - self._push_target) * direction
+                >= -RESTING_PUSH_ARRIVE_TOL)
+            if reached_target:
                 self.abort(
-                    "Resting aborted: reached the push target without "
-                    f"stalling (stop missing on joint {joint})")
+                    f"Resting aborted [{joint_label(joint)}]: reached push "
+                    f"target without stalling (stop missing); "
+                    f"start={format_deg(self._push_start_angle)}, "
+                    f"measured={format_deg(measured)}, "
+                    f"target={format_deg(self._push_target)}, "
+                    f"tolerance={format_deg(RESTING_PUSH_ARRIVE_TOL)}")
                 return None, None, ["abort:" + self.error]
 
-            if measured <= lo + RESTING_PUSH_ARRIVE_TOL or \
-                    measured >= hi - RESTING_PUSH_ARRIVE_TOL:
+            at_low = measured <= lo + RESTING_PUSH_ARRIVE_TOL
+            at_high = measured >= hi - RESTING_PUSH_ARRIVE_TOL
+            if at_low or at_high:
                 self.abort(
-                    "Resting aborted: reached the padded limit without "
-                    f"stalling (joint {joint})")
+                    f"Resting aborted [{joint_label(joint)}]: reached "
+                    f"resting limit without stalling; "
+                    f"measured={format_deg(measured)}, "
+                    f"limits=[{format_deg(lo)}, {format_deg(hi)}], "
+                    f"push_target={format_deg(self._push_target)}, "
+                    f"tolerance={format_deg(RESTING_PUSH_ARRIVE_TOL)}")
                 return None, None, ["abort:" + self.error]
 
             if (len(self._window) >= 2
@@ -347,7 +397,11 @@ class RestingController:
         target = self._backoff_target
         if self._phase_elapsed >= RESTING_PUSH_TIMEOUT_SEC:
             self.abort(
-                f"Resting aborted: backoff timeout on joint {joint}")
+                f"Resting aborted [{joint_label(joint)}]: backoff timeout "
+                f"after {self._phase_elapsed:.2f} s "
+                f"(limit {RESTING_PUSH_TIMEOUT_SEC:.2f} s); "
+                f"measured={format_deg(angles[joint])}, "
+                f"backoff_target={format_deg(target)}")
             return None, None, ["abort:" + self.error]
 
         result = self._slow_target(joint, target, self.push_speed, dt)
@@ -365,7 +419,10 @@ class RestingController:
         """Step the internal reference toward the crouch/restore goal."""
         tol = WAYPOINT_TOL
         if self._phase_elapsed >= RESTING_MOVE_TIMEOUT_SEC:
-            self.abort("Resting aborted: move timeout")
+            self.abort(
+                f"Resting aborted: move timeout during {self.phase} after "
+                f"{self._phase_elapsed:.2f} s "
+                f"(limit {RESTING_MOVE_TIMEOUT_SEC:.2f} s)")
             return None, None, ["abort:" + self.error]
 
         target = list(goal)

@@ -18,7 +18,11 @@ from helpers.arm_constants import (
     SHOULDER,
 )
 
-from arm_action_driver.resting_controller import inferred_resting_entry
+from arm_action_driver.resting_controller import (
+    format_deg,
+    inferred_resting_entry,
+    joint_label,
+)
 
 
 class RestingEngine:
@@ -31,6 +35,7 @@ class RestingEngine:
             crouch=config.crouch_target,
             move_speed=ACTION_MOVE_SPEED_RAD_S,
             push_speed=RESTING_PUSH_RATE)
+        self._last_phase = self.controller.phase
 
     def begin(self, config, command=None, adopted=False):
         """Start the resting collapse/restore engine."""
@@ -110,8 +115,11 @@ class RestingEngine:
             now - received_at <= RESTING_FEEDBACK_TIMEOUT_SEC
             for received_at in host.measured_at
         ]
+        previous_phase = controller.phase
         target, max_step, events = controller.update(
             host.measured, DT, feedback_fresh=fresh, enabled=host.enabled)
+        if controller.phase != previous_phase:
+            self._log_phase(previous_phase, controller)
         for event in events:
             self.handle_event(config, event)
 
@@ -131,6 +139,31 @@ class RestingEngine:
 
         if controller.phase == controller.PHASE_DONE:
             self.finish_restore()
+
+    def _log_phase(self, previous_phase, controller):
+        """Log a resting phase transition with the active joint details."""
+        phase = controller.phase
+        detail = ""
+        joint = controller._push_joint
+        if (joint is not None and phase in (
+                controller.PHASE_PUSH_SHOULDER,
+                controller.PHASE_PUSH_ELBOW,
+                controller.PHASE_BACKOFF_SHOULDER,
+                controller.PHASE_BACKOFF_ELBOW)):
+            low, high = controller.limits[joint]
+            target = (
+                controller._push_target
+                if phase in controller._PUSH_PHASES
+                else controller._backoff_target)
+            measured = controller._reference[joint] \
+                if controller._reference is not None else float("nan")
+            detail = (
+                f" [{joint_label(joint)}] reference="
+                f"{format_deg(measured)}, target="
+                f"{format_deg(target) if target is not None else 'none'}, "
+                f"resting_limits=[{format_deg(low)}, {format_deg(high)}]")
+        self.host.get_logger().info(
+            f"Resting phase: {previous_phase} -> {phase}{detail}")
 
     def handle_event(self, config, event):
         """Apply one transition event from the resting controller."""
