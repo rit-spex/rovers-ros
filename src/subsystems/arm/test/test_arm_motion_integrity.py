@@ -347,7 +347,7 @@ class Rig:
         ]
 
     def cycle(self, command=None):
-        """Run one 20 Hz cycle; returns the plant pose after the step."""
+        """Run one control-rate cycle; returns the plant pose after the step."""
         measured = self.plant.feedback()
         self.driver.measured = list(measured)
         self.driver.measured_at = [time.monotonic()] * len(measured)

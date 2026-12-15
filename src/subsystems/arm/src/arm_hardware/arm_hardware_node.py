@@ -9,10 +9,11 @@ a stop.  It never publishes command ownership or limit policy.
 import math
 
 from helpers.arm_constants import (
+    ARM_CAN_PERIOD_SEC,
     ArmJoint,
     ARM_ENABLED_TOPIC,
     ARM_TORQUE_ENABLED_TOPIC, ARM_TORQUE_STATE_TOPIC,
-    CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS, DT,
+    CURRENT_ANGLE_TOPICS, CURRENT_VELOCITY_TOPICS,
     ESTOP_TOPIC, FIRE_SOLENOID_TOPIC,
     STANDARD_CAN_ANGLE_SIGNALS, STANDARD_CAN_READ_MOTORS,
     TARGET_ANGLE_TOPICS, TORQUE_STATE_REFRESH_SEC,
@@ -106,11 +107,11 @@ class ArmHardwareNode(Node):
             qos_profile=10,
         )
 
-        # Request OpenCAN positions at the controller rate.  The feedback
-        # path used to run at 2 Hz, which left the 20 Hz controller working
-        # from stale angles for several cycles.
+        # Request OpenCAN positions at the arm CAN rate (30 Hz), faster than
+        # the 20 Hz control loop, without changing the rest of the stack or
+        # the drivebase CAN cadence.
         self.create_timer(
-            timer_period_sec=DT,
+            timer_period_sec=ARM_CAN_PERIOD_SEC,
             callback=self.request_position,
         )
         # The master uses this level in /ARM/READY.  Republish it so a

@@ -25,6 +25,7 @@ from helpers.arm_constants import (
     ACTION_ACTIVE_ZENITH,
     ACTION_MOVE_SPEED_RAD_S,
     ARM_POSE_SOURCE_ACTION_DRIVER,
+    DT,
     HOMING_TARGET,
     RESTING_CROUCH_TARGET,
     ArmJoint,
@@ -120,8 +121,10 @@ def _send(node, command):
     node._on_command(String(data=command))
 
 
-def _run_cycles(node, count=40):
-    """Advance enough control cycles for a short move to arrive."""
+def _run_cycles(node, count=None):
+    """Advance enough control cycles (about 2 s) for a short move."""
+    if count is None:
+        count = int(round(2.0 / DT))
     for _ in range(count):
         if node.active != ACTION_ACTIVE_IDLE and node.ready:
             node.admitted = node.active

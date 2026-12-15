@@ -291,7 +291,11 @@ def is_planner_command(command):
 # Control timing
 # =============================================================================
 
-DT = 0.05  # Arm control period [s], shared by all nodes
+DT = 0.05  # Arm control period [s] (20 Hz), shared by arm nodes
+# The arm hardware node polls the OpenCAN drives faster than the control loop
+# so position/torque feedback is fresher without changing the rest of the
+# stack or the drivebase CAN cadence.
+ARM_CAN_PERIOD_SEC = 1.0 / 30.0
 
 # On a cold write path (first pose after construction or reset) a target
 # this close to the measured pose is adopted as the ramp reference instead
@@ -719,7 +723,7 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # on the enable edge.  Values are joint-space [rad/s^2]; the handler converts
 # them to encoder pulses/s^2 with each motor's ticks_per_rad.  The old
 # 1.5/2.0 ramps were faster than the host's write-path acceleration ceiling
-# (SAFETY_MAX_ACCEL_RAD_S2), so the drive re-planned hard on every 25 Hz
+# (SAFETY_MAX_ACCEL_RAD_S2), so the drive re-planned hard on every 20 Hz
 # target and the motion visibly jittered.  These values match the elbow
 # tuning from the stable-arm-6 profile and sit at/below the host ceilings.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position

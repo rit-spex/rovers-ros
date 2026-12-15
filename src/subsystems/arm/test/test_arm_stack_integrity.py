@@ -65,7 +65,7 @@ from helpers.arm_constants import (  # noqa: E402
 )
 
 SPIN_STEP_SEC = 0.01
-FEEDBACK_PERIOD_SEC = 0.05
+FEEDBACK_PERIOD_SEC = DT
 # One control cycle of travel is allowed when a hold arrives one sample late.
 HOLD_STEP_TOL_RAD = max(ARM_MOTOR_MAX_ANG_VEL) * DT + 1e-6
 
@@ -540,7 +540,7 @@ def test_home_joint_moves_only_the_selected_joint():
         # Shift+number key so the deadman timer stays refreshed.
         for _ in range(80):
             rig.command("home_joint:1")
-            rig.spin_for(executor, 0.05)
+            rig.spin_for(executor, DT)
         rig.command("home_release")
         rig.spin_for(executor, 0.5)
 

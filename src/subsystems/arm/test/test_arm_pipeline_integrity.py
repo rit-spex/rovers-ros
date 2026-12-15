@@ -77,7 +77,7 @@ from helpers.arm_constants import (  # noqa: E402
 )
 
 SPIN_STEP_SEC = 0.01
-FEEDBACK_PERIOD_SEC = 0.05
+FEEDBACK_PERIOD_SEC = DT
 # One control cycle of travel is allowed when a lock hold arrives one
 # sample late.  A stiff, non-backdriven drive cannot move a locked joint
 # more than this.

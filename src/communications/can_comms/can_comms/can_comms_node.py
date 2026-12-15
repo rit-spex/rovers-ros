@@ -1,7 +1,7 @@
 import shutil
 import subprocess
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 import can
@@ -20,6 +20,7 @@ from constants.CAN_constants import (
 )
 from constants.can_encoding import TeensyCommunication
 from constants.status_codes import (
+    can_error_classes,
     can_error_hint,
     can_error_is_fatal,
     describe_can_error,
@@ -28,7 +29,7 @@ from constants.status_codes import (
 
 import rclpy.publisher
 import rclpy.subscription
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 INTERFACE = "socketcan"
 CHANNEL = "can0"
@@ -43,6 +44,8 @@ RESET_BACKOFF_INITIAL_SEC = 2.0
 RESET_BACKOFF_MAX_SEC = 30.0
 ERROR_LOG_REPEAT_SEC = 0.5
 CAN_ERROR_TOPIC = "can_err"
+CAN_REPORT_TOPIC = "can_report"
+REPORT_PERIOD_SEC = 10.0
 
 
 class CAN(Node):
@@ -62,6 +65,16 @@ class CAN(Node):
         self.__last_error_log_at = 0.0
         self.__last_reset_at = float("-inf")
         self.__reset_backoff = RESET_BACKOFF_INITIAL_SEC
+        self.__window_errors = 0
+        self.__window_ignored = 0
+        self.__window_classes = Counter()
+        self.__class_totals = Counter()
+        self.__ignored_total = 0
+        self.__fatal_total = 0
+        self.__reset_count = 0
+        self.__last_error_at = None
+        self.__last_error_text = "none"
+        self.__window_start = time.monotonic()
         if not self.reset_network():
             self.get_logger().error(
                 "Continuing with the current can0 configuration; verify the "
@@ -105,6 +118,10 @@ class CAN(Node):
             callback=self.__on_estop_received,
             qos_profile=10,
         )
+
+        self.__report_publisher = self.create_publisher(
+            String, CAN_REPORT_TOPIC, qos_profile=10)
+        self.create_timer(REPORT_PERIOD_SEC, self.__publish_report)
 
     def reset_network(self) -> bool:
         """
@@ -154,6 +171,11 @@ class CAN(Node):
             self.get_logger().info(
                 "E-STOP cleared, CAN output re-enabled")
 
+    def note_ignored_error(self, error_id):
+        """Count an ignored error frame for the periodic report."""
+        self.__ignored_total += 1
+        self.__window_ignored += 1
+
     def __on_can_error(self, msg: Can):
         """
         Log one error frame and reset only when fatal errors pile up.
@@ -166,14 +188,23 @@ class CAN(Node):
         """
         now = time.monotonic()
         if is_ignored_can_error(msg.id):
+            self.note_ignored_error(msg.id)
             return
         self.__error_count += 1
+        self.__window_errors += 1
         if now - self.__last_reset_at > RESET_BACKOFF_MAX_SEC:
             self.__reset_backoff = RESET_BACKOFF_INITIAL_SEC
 
         fatal = can_error_is_fatal(msg.id)
         text = describe_can_error(msg.id, msg.buf)
         hint = can_error_hint(msg.id)
+        for name in can_error_classes(msg.id):
+            self.__window_classes[name] += 1
+            self.__class_totals[name] += 1
+        self.__last_error_at = now
+        self.__last_error_text = text
+        if fatal:
+            self.__fatal_total += 1
         if now - self.__last_error_log_at >= ERROR_LOG_REPEAT_SEC:
             self.__last_error_log_at = now
             self.get_logger().warning(
@@ -201,6 +232,7 @@ class CAN(Node):
             f"{min(self.__reset_backoff * 2, RESET_BACKOFF_MAX_SEC):.1f}s)")
         self.__log_interface_stats("before reset")
         self.__last_reset_at = now
+        self.__reset_count += 1
         self.__fatal_times.clear()
         self.__reset_backoff = min(
             self.__reset_backoff * 2, RESET_BACKOFF_MAX_SEC)
@@ -230,6 +262,39 @@ class CAN(Node):
             return
         for line in result.stdout.strip().splitlines():
             self.get_logger().info(f"{CHANNEL} {label}: {line.strip()}")
+
+    def __publish_report(self):
+        """Publish a periodic CAN error count and last-error summary."""
+        now = time.monotonic()
+        elapsed = max(0.001, now - self.__window_start)
+        window_classes = ", ".join(
+            f"{name}={count}"
+            for name, count in sorted(self.__window_classes.items())
+        ) or "none"
+        total_classes = ", ".join(
+            f"{name}={count}"
+            for name, count in sorted(self.__class_totals.items())
+        ) or "none"
+        if self.__last_error_at is None:
+            last = "none"
+        else:
+            last = (
+                f"{now - self.__last_error_at:.1f}s ago "
+                f"{self.__last_error_text}")
+        text = (
+            f"CAN {elapsed:.1f}s report: window_errors="
+            f"{self.__window_errors} [{window_classes}], "
+            f"window_ignored={self.__window_ignored}, "
+            f"total_errors={self.__error_count}, "
+            f"total_ignored={self.__ignored_total}, "
+            f"total_classes=[{total_classes}], "
+            f"fatal={self.__fatal_total}, resets={self.__reset_count}, "
+            f"last={last}")
+        self.__report_publisher.publish(String(data=text))
+        self.__window_start = now
+        self.__window_errors = 0
+        self.__window_classes = Counter()
+        self.__window_ignored = 0
 
     def __send_safe_stop(self, include_estop: bool = True):
         """Send the transport-owned safe defaults on /ESTOP or shutdown.
@@ -358,6 +423,7 @@ class JETSON_LISTENER(can.Listener):
         # health path before the E_STOP/ID lookup below.
         if msg.is_error_frame:
             if is_ignored_can_error(msg.arbitration_id):
+                self.__node.note_ignored_error(msg.arbitration_id)
                 return
             self.__error_publisher.publish(
                 Can(id=msg.arbitration_id, buf=self.__buffer(msg))

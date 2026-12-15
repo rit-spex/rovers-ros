@@ -156,7 +156,7 @@ class ArmActionDriverNode(Node):
         self.create_timer(DT, self._update)
         # The control ramp advances at DT (20 Hz).  Republishing the current
         # setpoint faster keeps the output comfortably above the required
-        # 20 Hz even when the executor is busy; it never changes the motion.
+        # rate even when the executor is busy; it never changes the motion.
         self.create_timer(
             1.0 / max(1.0, ACTION_OUTPUT_RATE_HZ),
             self._republish_setpoint)
@@ -528,8 +528,8 @@ class ArmActionDriverNode(Node):
 
         While an action owns the arm, resend the exact pose and speed cap
         this driver last published.  This keeps the output stream above the
-        required 20 Hz without advancing the ramp, so it cannot change the
-        motion or the requested speed.
+        required control rate without advancing the ramp, so it cannot change
+        the motion or the requested speed.
         """
         if self.active == ACTION_ACTIVE_IDLE or not self.ready:
             return

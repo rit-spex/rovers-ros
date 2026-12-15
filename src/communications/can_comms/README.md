@@ -35,6 +35,13 @@ interface: bouncing `can0` while the bus is live tends to create more
 errors, and `reset_can.zsh` already enables `restart-ms 100`, so the
 controller recovers from bus-off on its own.
 
+## Periodic report
+
+Every 10 s the node publishes a `std_msgs/String` on `can_report` with the
+window error count and per-class counts, the ignored `0x088` count, lifetime
+error and class totals, the fatal count, the number of `can0` resets, and
+the last error with its age.
+
 ## `reset_can.zsh`
 
 Runs `ip link set can0 type can bitrate 1000000 restart-ms 100
