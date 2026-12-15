@@ -502,7 +502,7 @@ MECHANICAL_LIMITS = [
 
 # While resting, the shoulder and elbow may travel past their normal
 # mechanical limits by this much.
-RESTING_LIMIT_PADDING = math.radians(30.0)
+RESTING_LIMIT_PADDING = math.radians(60.0)
 RESTING_LIMITS = [
     MECHANICAL_LIMITS[0],
     (MECHANICAL_LIMITS[1][0] - RESTING_LIMIT_PADDING,
@@ -516,9 +516,10 @@ RESTING_LIMITS = [
 # Resting collapse: crouch, push each joint into its stop, back off, then
 # remove torque.  The action driver's shared cruise speed is used for the
 # crouch/restore; only the pushes and backoffs run at the slow rate.
+# Both resting speeds are doubled from the original values.
 RESTING_CROUCH_TARGET = [0.0, 0.0, math.radians(135.0), 0.0, 0.0]
-RESTING_MOVE_ANG_VEL = math.radians(2.0)
-RESTING_PUSH_RATE = math.radians(1.0)
+RESTING_MOVE_ANG_VEL = math.radians(4.0)
+RESTING_PUSH_RATE = math.radians(2.0)
 RESTING_MOVE_TIMEOUT_SEC = 240.0
 
 RESTING_PUSH_MARGIN = math.radians(5.0)
