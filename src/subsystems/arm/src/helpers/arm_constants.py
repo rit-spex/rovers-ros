@@ -343,7 +343,7 @@ JOINT_LIMIT_SPEED_MIN_SCALE = 0.5
 # (MOTOR_PROFILE_ACCEL_RAD_S2) so the safety layer, not the drive, owns the
 # soft ramp.
 SAFETY_MAX_ACCEL_RAD_S2 = [
-    math.radians(45.0),  # base
+    math.radians(25.0),  # base
     math.radians(20.0),  # shoulder
     math.radians(45.0),  # elbow
     math.radians(15.0),  # wrist bend
@@ -356,7 +356,7 @@ SAFETY_MAX_ACCEL_RAD_S2 = [
 # resting reference, and drive profile deceleration all use these values so
 # every layer slows down at the same rate.
 SAFETY_MAX_DECEL_RAD_S2 = [
-    math.radians(135.0),  # base
+    math.radians(90.0),   # base
     math.radians(60.0),   # shoulder
     math.radians(135.0),  # elbow
     math.radians(45.0),   # wrist bend
@@ -540,7 +540,10 @@ AXIS_SIGNS = {
 }
 
 TRANSLATION_SENS = 0.24       # SpaceMouse translation scale [in/unit]
-ROTATION_SENS = 0.016         # SpaceMouse rotation scale [rad/unit]
+# Rotation is doubled from 0.016 so the base yaw can reach its higher speed
+# with a full stick twist; shoulder, elbow, and wrist still hit their own
+# joint/profile caps before this becomes binding.
+ROTATION_SENS = 0.032         # SpaceMouse rotation scale [rad/unit]
 
 # The SpaceMouse reports raw HID values up to about +/-350 (some models a
 # little higher).  Normalizing against 350 uses the full stick throw; values
@@ -742,7 +745,7 @@ ARM_MOTOR_PARAMS = [
         tick_offset=-308000,
         tick_lower_limit=-1040833,
         tick_upper_limit=954000,
-        max_speed=500,
+        max_speed=750,
     ),  # base
     ArmMotorParams(
         ticks_per_rad=262144,
@@ -798,13 +801,16 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # ceiling (SAFETY_MAX_ACCEL_RAD_S2), so the drive re-planned hard on every
 # 20 Hz target and the motion visibly jittered.  Both the shoulder and the
 # elbow are softer than the stable-arm-6 profile because they still jittered.
+# Base uses a softer ramp than before to damp the arm's yaw inertia, while its
+# motor velocity cap is raised to 750 RPM (~56 deg/s at 80:1) to remove the
+# slow full-stick yaw.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
-MOTOR_PROFILE_ACCEL_RAD_S2 = (0.8, 0.2, 0.25)
+MOTOR_PROFILE_ACCEL_RAD_S2 = (0.45, 0.2, 0.25)
 # Drive deceleration uses the same shared joint-space braking ceiling as
 # the host layers so the drive never lags or fights their slowdown.
 MOTOR_PROFILE_DECEL_RAD_S2 = tuple(SAFETY_MAX_DECEL_RAD_S2[:3])
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
-MOTOR_MAX_ACCEL_RAD_S2 = (0.8, 0.25, 0.3)
+MOTOR_MAX_ACCEL_RAD_S2 = (0.5, 0.25, 0.3)
 MOTOR_MAX_DECEL_RAD_S2 = tuple(SAFETY_MAX_DECEL_RAD_S2[:3])
 # Fraction of each motor's rated profile velocity.  The shoulder and elbow
 # are capped at 0.5 and 0.4 respectively (about 7.5 and 15 deg/s).
