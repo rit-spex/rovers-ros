@@ -371,6 +371,13 @@ TELEOP_INPUT_TIMEOUT_SEC = 0.5
 # Teleop republish rate.
 TELEOP_PUBLISH_RATE_HZ = 50.0
 
+# Low-pass cutoff on the shaped SpaceMouse axes.  At full stick the joint
+# speed caps dominate and the motion reads smooth; at fine deflections the
+# raw sensor quantization/noise is otherwise passed straight through to the
+# drive.  An explicit zero target snaps the filter so releasing the stick
+# still stops immediately.
+TELEOP_INPUT_FILTER_HZ = 5.0
+
 # One liveness window for every pose-like stream in the arm path: producer
 # poses, the action driver's state heartbeat, and the master's authorized
 # pose to the safety limits node.  All are published at the control rate.

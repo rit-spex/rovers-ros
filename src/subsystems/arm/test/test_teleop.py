@@ -17,6 +17,7 @@ from arm_teleop.arm_teleop_node import (
     clamp_vector_norm,
     is_stale,
     normalize,
+    smooth_axis,
 )
 from helpers.arm_constants import (
     DT,
@@ -210,3 +211,13 @@ def test_raw_range_uses_the_full_stick_throw():
     assert normalize(RAW_MAX / 2.0, RAW_MAX) == 0.5
     assert normalize(RAW_MAX * 2.0, RAW_MAX) == 1.0
     assert normalize(-RAW_MAX, RAW_MAX) == -1.0
+
+
+def test_smooth_axis_low_passes_noise_but_snaps_to_zero():
+    """Fine input is smoothed; a release passes straight through."""
+    first = smooth_axis(0.0, 0.2, 0.25)
+    assert first == pytest.approx(0.05)
+    second = smooth_axis(first, 0.2, 0.25)
+    assert second > first
+    assert second < 0.2
+    assert smooth_axis(second, 0.0, 0.25) == 0.0

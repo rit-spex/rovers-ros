@@ -60,6 +60,7 @@ from helpers.arm_constants import (
     SPACEMOUSE_AXES_TOPIC,
     SPACEMOUSE_AXIS_NAMES,
     SPACEMOUSE_DROPOUT_HOLD_SEC,
+    TELEOP_INPUT_FILTER_HZ,
     TELEOP_INPUT_TIMEOUT_SEC,
     TELEOP_PUBLISH_RATE_HZ,
     TELEOP_VELOCITY_TOPIC,
@@ -190,6 +191,21 @@ class AxisHold:
         self._zero_since = None
 
 
+def smooth_axis(value, target, alpha) -> float:
+    """Low-pass one shaped axis, snapping immediately on an explicit zero.
+
+    ``alpha`` is the per-cycle blend factor in [0, 1].  A zero ``target`` is
+    an operator release or deadzone exit, not sensor noise, so it bypasses
+    the filter and the next published command is exactly zero.
+    """
+    target = float(target)
+    if target == 0.0:
+        return 0.0
+    alpha = max(0.0, min(1.0, float(alpha)))
+    value = float(value)
+    return value + alpha * (target - value)
+
+
 def clamp_vector_norm(values) -> tuple:
     """Scale a vector so its magnitude never exceeds one.
 
@@ -260,6 +276,7 @@ class ArmTeleopNode(Node):
         from a bad constant edit (zero rate, negative timeout, and so on).
         """
         self.__rate_hz = max(1.0, float(TELEOP_PUBLISH_RATE_HZ))
+        self.__filter_hz = max(0.0, float(TELEOP_INPUT_FILTER_HZ))
         self.__translation_sens = max(0.0, float(TRANSLATION_SENS))
         self.__rotation_sens = max(0.0, float(ROTATION_SENS))
         self.__deadzone = min(0.99, max(0.0, float(DEADZONE)))
@@ -312,13 +329,32 @@ class ArmTeleopNode(Node):
         return incumbents
 
     def __shaped_axes(self) -> dict:
-        """Shape every raw axis once for this cycle."""
+        """Shape and lightly smooth every raw axis for this cycle."""
         raw = self.__fresh_axes()
-        return {
+        shaped = {
             axis: self.__shapers[axis].process(
                 normalize(raw[axis] * AXIS_SIGNS[axis], RAW_MAX))
             for axis in SPACEMOUSE_AXIS_NAMES
         }
+        rate_hz = getattr(self, "_ArmTeleopNode__rate_hz",
+                          TELEOP_PUBLISH_RATE_HZ)
+        filter_hz = getattr(self, "_ArmTeleopNode__filter_hz", 0.0)
+        if filter_hz <= 0.0:
+            alpha = 1.0
+        else:
+            dt = 1.0 / max(1.0, float(rate_hz))
+            tau = 1.0 / (2.0 * math.pi * filter_hz)
+            alpha = dt / (dt + tau)
+        filtered = getattr(self, "_ArmTeleopNode__filtered_axes", None)
+        if filtered is None:
+            filtered = dict.fromkeys(SPACEMOUSE_AXIS_NAMES, 0.0)
+            self.__filtered_axes = filtered
+        result = {}
+        for axis in SPACEMOUSE_AXIS_NAMES:
+            value = smooth_axis(filtered[axis], shaped[axis], alpha)
+            filtered[axis] = value
+            result[axis] = value
+        return result
 
     def __publish_commands(self):
         """Publish the latest normalized velocity."""
