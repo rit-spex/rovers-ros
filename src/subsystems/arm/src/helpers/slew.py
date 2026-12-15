@@ -201,6 +201,7 @@ class SlewLimiter:
                     # The command is already ahead of the target.  Wait for
                     # the target to catch up instead of reversing.
                     desired = 0.0
+                rate = decel
             else:
                 # A stationary target still needs a bounded stopping
                 # approach so the command lands on it.  Braking uses the
@@ -215,10 +216,10 @@ class SlewLimiter:
                     desired = 0.0
                     self.velocity[index] = 0.0
 
-            slowing = (
-                desired * self.velocity[index] < 0.0
-                or abs(desired) < abs(self.velocity[index]))
-            rate = decel if slowing else accel
+                slowing = (
+                    desired * self.velocity[index] < 0.0
+                    or abs(desired) < abs(self.velocity[index]))
+                rate = decel if slowing else accel
             velocity = max(
                 self.velocity[index] - rate * dt,
                 min(self.velocity[index] + rate * dt, desired))

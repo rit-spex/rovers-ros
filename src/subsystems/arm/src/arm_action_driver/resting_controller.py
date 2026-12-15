@@ -12,6 +12,8 @@ Phases:
     COLLAPSED / HOLD --R--> TORQUE_ON -> MOVE_OUT -> DONE
 """
 
+import math
+
 from helpers.angles import wrap2pi
 from helpers.arm_constants import (
     DT,
@@ -29,6 +31,7 @@ from helpers.arm_constants import (
     RESTING_STALL_MOVE_EPS,
     RESTING_STALL_WINDOW_SEC,
     RESTING_START_GRACE_SEC,
+    SAFETY_MAX_DECEL_RAD_S2,
     SHOULDER,
     WAYPOINT_TOL,
 )
@@ -42,12 +45,24 @@ def inferred_resting_entry(adopted, angles, torque_enabled):
     return not torque_enabled and is_resting_pose(angles)
 
 
-def _clamp_step(target, angle, lo, hi, max_step):
-    """Step ``angle`` toward ``target`` by at most ``max_step``."""
+def _ramped_step(target, angle, rate, decel, dt):
+    """Step ``angle`` toward ``target`` with a constant-deceleration landing."""
     diff = wrap2pi(target - angle)
-    step = max(-max_step, min(max_step, diff))
-    next_angle = angle + step
-    return max(lo, min(hi, next_angle))
+    if abs(diff) <= 1e-12:
+        return float(target)
+    speed = max(0.0, float(rate))
+    if decel > 0.0:
+        speed = min(speed, math.sqrt(2.0 * decel * abs(diff)))
+    step = speed * dt
+    if abs(diff) <= step:
+        return float(target)
+    return angle + math.copysign(step, diff)
+
+
+def _joint_decel(index):
+    """Return the shared braking ceiling for a joint index."""
+    return float(SAFETY_MAX_DECEL_RAD_S2[
+        min(index, len(SAFETY_MAX_DECEL_RAD_S2) - 1)])
 
 
 class RestingController:
@@ -256,8 +271,9 @@ class RestingController:
         """Step one reference joint toward ``target`` at ``rate``."""
         lo, hi = self.limits[joint]
         clamped = max(lo, min(hi, float(target)))
-        self._reference[joint] = _clamp_step(
-            clamped, self._reference[joint], lo, hi, rate * dt)
+        self._reference[joint] = max(lo, min(hi, _ramped_step(
+            clamped, self._reference[joint], rate,
+            _joint_decel(joint), dt)))
         return list(self._reference)
 
     def _step_push(self, angles, dt):
@@ -361,8 +377,10 @@ class RestingController:
         max_step = self.move_speed * dt
         for index in range(len(self._reference)):
             low, high = self.limits[index]
-            self._reference[index] = _clamp_step(
-                target[index], self._reference[index], low, high, max_step)
+            clamped = max(low, min(high, target[index]))
+            self._reference[index] = max(low, min(high, _ramped_step(
+                clamped, self._reference[index], self.move_speed,
+                _joint_decel(index), dt)))
         self._reference = [
             max(low, min(high, value))
             for value, (low, high) in zip(self._reference, self.limits)

@@ -323,8 +323,11 @@ SAFETY_MAX_ACCEL_RAD_S2 = [
     math.radians(15.0),  # wrist twist
 ]
 
-# Braking ceiling [rad/s^2].  Higher than the acceleration ceiling so the arm
-# still starts smoothly but stops promptly when the operator releases input.
+# Shared braking ceiling [rad/s^2], per joint in ARM_JOINT_NAMES order.
+# Higher than the acceleration ceiling so the arm still starts smoothly but
+# stops promptly.  The safety write path, planner follower, action motion,
+# resting reference, and drive profile deceleration all use these values so
+# every layer slows down at the same rate.
 SAFETY_MAX_DECEL_RAD_S2 = [
     math.radians(135.0),  # base
     math.radians(60.0),   # shoulder
@@ -695,7 +698,7 @@ ARM_MOTOR_PARAMS = [
     ),  # shoulder
     ArmMotorParams(
         ticks_per_rad=-TINSMITH_M4230_TICKS_PER_RAD,
-        tick_offset=860000,
+        tick_offset=911000,
         tick_lower_limit=-238000,
         tick_upper_limit=1959000,
         max_speed=500,
@@ -742,12 +745,12 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # elbow are softer than the stable-arm-6 profile because they still jittered.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
 MOTOR_PROFILE_ACCEL_RAD_S2 = (0.8, 0.2, 0.25)
-# Deceleration is kept higher than acceleration so a released controller
-# stops promptly while starts stay smooth.
-MOTOR_PROFILE_DECEL_RAD_S2 = (2.5, 1.0, 1.0)
+# Drive deceleration uses the same shared joint-space braking ceiling as
+# the host layers so the drive never lags or fights their slowdown.
+MOTOR_PROFILE_DECEL_RAD_S2 = tuple(SAFETY_MAX_DECEL_RAD_S2[:3])
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
 MOTOR_MAX_ACCEL_RAD_S2 = (0.8, 0.25, 0.3)
-MOTOR_MAX_DECEL_RAD_S2 = (3.0, 1.2, 1.2)
+MOTOR_MAX_DECEL_RAD_S2 = tuple(SAFETY_MAX_DECEL_RAD_S2[:3])
 # Fraction of each motor's rated profile velocity.  The shoulder and elbow
 # are capped at 0.5 and 0.4 respectively (about 7.5 and 15 deg/s).
 MOTOR_PROFILE_VELOCITY_SCALE = (1.0, 0.5, 0.4)

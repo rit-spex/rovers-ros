@@ -619,8 +619,12 @@ class RoverArmController:
     def _ramp_component(value, target, accel, decel, dt):
         if target == value:
             return value
-        slowing = abs(target) < abs(value) or target * value < 0.0
-        limit = decel if slowing else accel
+        # Only a stop or a reversal uses the faster brake ramp.  A small
+        # same-direction reduction follows the normal ramp so fine stick
+        # corrections do not chatter between two different rates.
+        stopping = (
+            abs(target) <= TELEOP_STOP_EPSILON or target * value < 0.0)
+        limit = decel if stopping else accel
         step = limit * dt
         delta = target - value
         if abs(delta) <= step:

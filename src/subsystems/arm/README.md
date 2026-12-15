@@ -451,7 +451,9 @@ Behaviour:
   limits node never releases or adds a lock.
 - Every mode follows the producer's per-joint increments under a per-joint
   acceleration ceiling. The scalar `max_joint_speed` is an upper cap, not a
-  trajectory; safety does not re-time the pose stream.
+  trajectory; safety does not re-time the pose stream. Braking uses the shared
+  `SAFETY_MAX_DECEL_RAD_S2` ceiling, the same rate used by the planner
+  follower, action motion, resting reference, and drive profiles.
 - Within 5 degrees of a position limit, the velocity cap ramps linearly down
   to half speed at the limit. The easing applies only toward that limit, so
   backing away is not slowed.
@@ -520,7 +522,8 @@ Behaviour:
   hard gate.
 - Every action, including resting, advances its own internal per-joint
   setpoint. Resting does not publish its final goal and rely on safety to
-  create the trajectory.
+  create the trajectory. Motion and resting land under the shared
+  deceleration ceiling instead of snapping at the target.
 - Homing and flip are side-aware. A flip started from a front or back
   workspace octant requires planar mode; only a side octant flips directly.
   Zenith holds the measured base and wrist twist. A repeated zenith command

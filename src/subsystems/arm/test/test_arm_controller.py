@@ -14,6 +14,8 @@ from helpers.arm_constants import (
     PICK_AND_PLACE_FLIPPED_LIMITS,
     PICK_AND_PLACE_LIMITS,
     SAFETY_MAX_ACCEL_RAD_S2,
+    TELEOP_ACCEL_IN_S2,
+    TELEOP_DECEL_IN_S2,
     TRANSLATION_SENS,
 )
 from helpers.kinematics.linkage_models import rotation_to_rpy
@@ -192,6 +194,20 @@ def test_teleop_stop_keeps_the_last_reference():
     assert controller.target_angles == pytest.approx(
         controller.teleop_reference)
     assert controller.target_angles != pytest.approx(HOMING_TARGET)
+
+
+def test_fine_same_direction_teleop_reduction_uses_the_smooth_ramp():
+    result = RoverArmController._ramp_component(
+        1.0, 0.5, TELEOP_ACCEL_IN_S2, TELEOP_DECEL_IN_S2, 0.01)
+
+    assert result == pytest.approx(1.0 - TELEOP_ACCEL_IN_S2 * 0.01)
+
+
+def test_teleop_release_uses_the_brake_ramp():
+    result = RoverArmController._ramp_component(
+        1.0, 0.0, TELEOP_ACCEL_IN_S2, TELEOP_DECEL_IN_S2, 0.01)
+
+    assert result == pytest.approx(1.0 - TELEOP_DECEL_IN_S2 * 0.01)
 
 
 def test_planar_teleop_rotation_follows_the_measured_base():

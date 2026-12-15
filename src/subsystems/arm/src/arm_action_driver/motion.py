@@ -34,6 +34,7 @@ from helpers.arm_constants import (
     ARM_JOINT_NAMES,
     ARM_MOTOR_MAX_ANG_VEL,
     DT,
+    SAFETY_MAX_DECEL_RAD_S2,
 )
 from helpers.ramp import synchronized_speeds
 from helpers.regions import is_side_octant
@@ -337,7 +338,12 @@ class MoveController:
                 speed = min(
                     ACTION_MOVE_SPEED_RAD_S,
                     float(ARM_MOTOR_MAX_ANG_VEL[index]))
-            step = speed * DT
+            # Land with the same constant deceleration used by the planner,
+            # safety write path, and drives instead of snapping at the end.
+            decel = float(SAFETY_MAX_DECEL_RAD_S2[
+                min(index, len(SAFETY_MAX_DECEL_RAD_S2) - 1)])
+            stopping_speed = math.sqrt(2.0 * decel * abs(delta))
+            step = min(speed, stopping_speed) * DT
             if abs(delta) <= step:
                 output[index] = goal[index]
             else:
