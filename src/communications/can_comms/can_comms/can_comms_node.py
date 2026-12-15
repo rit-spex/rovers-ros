@@ -45,6 +45,7 @@ RESET_BACKOFF_MAX_SEC = 30.0
 ERROR_LOG_REPEAT_SEC = 0.5
 CAN_ERROR_TOPIC = "can_err"
 CAN_REPORT_TOPIC = "can_report"
+CAN_REPORT_ENABLED = False
 REPORT_PERIOD_SEC = 15.0
 
 
@@ -119,9 +120,10 @@ class CAN(Node):
             qos_profile=10,
         )
 
-        self.__report_publisher = self.create_publisher(
-            String, CAN_REPORT_TOPIC, qos_profile=10)
-        self.create_timer(REPORT_PERIOD_SEC, self.__publish_report)
+        if CAN_REPORT_ENABLED:
+            self.__report_publisher = self.create_publisher(
+                String, CAN_REPORT_TOPIC, qos_profile=10)
+            self.create_timer(REPORT_PERIOD_SEC, self.__publish_report)
 
     def reset_network(self) -> bool:
         """
@@ -265,6 +267,8 @@ class CAN(Node):
 
     def __publish_report(self):
         """Publish a periodic CAN error count and last-error summary."""
+        if not CAN_REPORT_ENABLED:
+            return
         now = time.monotonic()
         elapsed = max(0.001, now - self.__window_start)
         window_classes = ", ".join(
