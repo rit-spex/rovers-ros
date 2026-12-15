@@ -715,15 +715,19 @@ ARM_MOTOR_MAX_ANG_VEL = [
 MAX_ANG_VEL = min(ARM_MOTOR_MAX_ANG_VEL)
 ANGULAR_SPEED_RAMP_TIME = 1.0
 
-# CiA 402 drive-profile configuration written to every OpenCAN motor on the
-# enable edge.  Values are joint-space [rad/s^2]; the handler converts them
-# to encoder pulses/s^2 with each motor's ticks_per_rad.
+# CiA 402 Profile Position ramp configuration written to every OpenCAN motor
+# on the enable edge.  Values are joint-space [rad/s^2]; the handler converts
+# them to encoder pulses/s^2 with each motor's ticks_per_rad.  The old
+# 1.5/2.0 ramps were faster than the host's write-path acceleration ceiling
+# (SAFETY_MAX_ACCEL_RAD_S2), so the drive re-planned hard on every 25 Hz
+# target and the motion visibly jittered.  These values match the elbow
+# tuning from the stable-arm-6 profile and sit at/below the host ceilings.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
-MOTOR_PROFILE_ACCEL_RAD_S2 = 1.5
-MOTOR_PROFILE_DECEL_RAD_S2 = 2.0
+MOTOR_PROFILE_ACCEL_RAD_S2 = 0.45
+MOTOR_PROFILE_DECEL_RAD_S2 = 0.55
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
-MOTOR_MAX_ACCEL_RAD_S2 = MOTOR_PROFILE_ACCEL_RAD_S2
-MOTOR_MAX_DECEL_RAD_S2 = MOTOR_PROFILE_DECEL_RAD_S2
+MOTOR_MAX_ACCEL_RAD_S2 = 0.5
+MOTOR_MAX_DECEL_RAD_S2 = 0.6
 
 
 def angle_limits(motor_idx: ArmJoint) -> tuple[float, float]:
