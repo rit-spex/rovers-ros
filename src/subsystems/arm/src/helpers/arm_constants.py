@@ -345,7 +345,7 @@ JOINT_LIMIT_SPEED_MIN_SCALE = 0.5
 SAFETY_MAX_ACCEL_RAD_S2 = [
     math.radians(25.0),  # base
     math.radians(20.0),  # shoulder
-    math.radians(45.0),  # elbow
+    math.radians(25.0),  # elbow
     math.radians(15.0),  # wrist bend
     math.radians(15.0),  # wrist twist
 ]
@@ -358,7 +358,7 @@ SAFETY_MAX_ACCEL_RAD_S2 = [
 SAFETY_MAX_DECEL_RAD_S2 = [
     math.radians(90.0),   # base
     math.radians(60.0),   # shoulder
-    math.radians(135.0),  # elbow
+    math.radians(75.0),   # elbow
     math.radians(45.0),   # wrist bend
     math.radians(45.0),   # wrist twist
 ]
@@ -803,14 +803,15 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # elbow are softer than the stable-arm-6 profile because they still jittered.
 # Base uses a softer ramp than before to damp the arm's yaw inertia, while its
 # motor velocity cap is raised to 750 RPM (~56 deg/s at 80:1) to remove the
-# slow full-stick yaw.
+# slow full-stick yaw.  Elbow ramp/decel were softened further so its motion
+# stays even near horizontal (~90 deg) postures where gravity load changes.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
-MOTOR_PROFILE_ACCEL_RAD_S2 = (0.45, 0.2, 0.25)
+MOTOR_PROFILE_ACCEL_RAD_S2 = (0.45, 0.2, 0.2)
 # Drive deceleration uses the same shared joint-space braking ceiling as
 # the host layers so the drive never lags or fights their slowdown.
 MOTOR_PROFILE_DECEL_RAD_S2 = tuple(SAFETY_MAX_DECEL_RAD_S2[:3])
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
-MOTOR_MAX_ACCEL_RAD_S2 = (0.5, 0.25, 0.3)
+MOTOR_MAX_ACCEL_RAD_S2 = (0.5, 0.25, 0.25)
 MOTOR_MAX_DECEL_RAD_S2 = tuple(SAFETY_MAX_DECEL_RAD_S2[:3])
 # Fraction of each motor's rated profile velocity.  The shoulder and elbow
 # are capped at 0.5 and 0.4 respectively (about 7.5 and 15 deg/s).
