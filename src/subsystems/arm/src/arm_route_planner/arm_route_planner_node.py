@@ -61,8 +61,10 @@ from helpers.arm_constants import (
     OCTANT_SIDE_MARGIN_DEG,
     POSE_PUBLISH_DIVIDER,
     SAFETY_MAX_ACCEL_RAD_S2,
+    SAFETY_MAX_DECEL_RAD_S2,
     TELEOP_ACCEL_IN_S2,
     TELEOP_ANG_ACCEL_RAD_S2,
+    TELEOP_ANG_DECEL_RAD_S2,
     TELEOP_DECEL_IN_S2,
     TELEOP_LEAD_LIMIT_DEG,
     TELEOP_LEAD_STALL_CYCLES,
@@ -113,7 +115,8 @@ class RoverArmController:
         # the lead/stall guard meaningful.
         self.teleop_ramp = SlewLimiter(
             self.max_ang_vel,
-            SAFETY_MAX_ACCEL_RAD_S2[:len(self.max_ang_vel)])
+            SAFETY_MAX_ACCEL_RAD_S2[:len(self.max_ang_vel)],
+            SAFETY_MAX_DECEL_RAD_S2[:len(self.max_ang_vel)])
         self.stall_events = 0
         self.target_angles: list[float] = cast(list[float], None)
         self._joint_intent: list[float] | None = None
@@ -707,8 +710,9 @@ class RoverArmController:
         linear = (TELEOP_ACCEL_IN_S2,) * 3
         decel = (TELEOP_DECEL_IN_S2,) * 3
         angular = (TELEOP_ANG_ACCEL_RAD_S2,) * 3
+        angular_decel = (TELEOP_ANG_DECEL_RAD_S2,) * 3
         accel_all = linear + angular
-        decel_all = decel + angular
+        decel_all = decel + angular_decel
         self.teleop_velocity = [
             self._ramp_component(v, t, accel_all[i], decel_all[i], dt)
             for i, (v, t) in enumerate(zip(self.teleop_velocity, target))

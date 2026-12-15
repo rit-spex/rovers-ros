@@ -48,6 +48,7 @@ from helpers.arm_constants import (
     JOINT_TARGET_TOPICS,
     POSE_TIMEOUT_SEC,
     SAFETY_MAX_ACCEL_RAD_S2,
+    SAFETY_MAX_DECEL_RAD_S2,
 )
 from helpers.limit_policy import limit_mode_limits
 from helpers.slew import SlewLimiter
@@ -91,6 +92,7 @@ class LimitEnforcer:
         self.ramp = SlewLimiter(
             ARM_MOTOR_MAX_ANG_VEL[:joint_count],
             SAFETY_MAX_ACCEL_RAD_S2[:joint_count],
+            SAFETY_MAX_DECEL_RAD_S2[:joint_count],
         )
         self.caps = [
             float(value) for value in ARM_MOTOR_MAX_ANG_VEL[:joint_count]

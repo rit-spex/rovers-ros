@@ -323,6 +323,16 @@ SAFETY_MAX_ACCEL_RAD_S2 = [
     math.radians(15.0),  # wrist twist
 ]
 
+# Braking ceiling [rad/s^2].  Higher than the acceleration ceiling so the arm
+# still starts smoothly but stops promptly when the operator releases input.
+SAFETY_MAX_DECEL_RAD_S2 = [
+    math.radians(135.0),  # base
+    math.radians(60.0),   # shoulder
+    math.radians(135.0),  # elbow
+    math.radians(45.0),   # wrist bend
+    math.radians(45.0),   # wrist twist
+]
+
 # Zero every teleop axis when the consolidated SpaceMouse sample has not
 # refreshed for this long.  The basestation republishes axes every cycle so
 # a dead link can be told apart from a held stick.
@@ -382,10 +392,12 @@ ORIENTATION_SNAP_OFF_AXIS = 0.25
 
 TELEOP_ACCEL_IN_S2 = 10.0
 # Stop is deliberately quicker than the start so releasing the stick does not
-# add unnecessary travel.  The safety acceleration ceiling still owns the
+# add unnecessary travel.  The safety deceleration ceiling still owns the
 # final joint-space deceleration.
-TELEOP_DECEL_IN_S2 = 20.0
+TELEOP_DECEL_IN_S2 = 80.0
 TELEOP_ANG_ACCEL_RAD_S2 = 3.5
+# Angular braking ceiling, separate from the start ramp so release is quick.
+TELEOP_ANG_DECEL_RAD_S2 = 14.0
 # Teleop stall guard.  A stall means the reference is asking for motion while
 # the measured joints are not moving.  A constant lagging offset is normal
 # feedback latency, not a stall, so the lead check alone must not latch it.
@@ -479,7 +491,7 @@ RAW_MAX = 350
 # A zero sample shorter than this is a sensor dropout, not the operator
 # releasing the stick.  The teleop node republishes the last nonzero value
 # until the zero has lasted this long [s].
-SPACEMOUSE_DROPOUT_HOLD_SEC = 0.1
+SPACEMOUSE_DROPOUT_HOLD_SEC = 0.05
 DEADZONE = 0.05  # Normalized deadzone - kills resting-hand drift
 INPUT_EXPONENT = 1.5       # Power curve - mild fine-control bias, not mushy
 # Extra travel needed to leave rest once the deadzone has zeroed an axis.
@@ -502,13 +514,14 @@ MECHANICAL_LIMITS = [
 
 # While resting, the shoulder and elbow may travel past their normal
 # mechanical limits by this much.
-RESTING_LIMIT_PADDING = math.radians(60.0)
+RESTING_SHOULDER_LIMIT_PADDING = math.radians(25.0)
+RESTING_ELBOW_LIMIT_PADDING = math.radians(60.0)
 RESTING_LIMITS = [
     MECHANICAL_LIMITS[0],
-    (MECHANICAL_LIMITS[1][0] - RESTING_LIMIT_PADDING,
+    (MECHANICAL_LIMITS[1][0] - RESTING_SHOULDER_LIMIT_PADDING,
      MECHANICAL_LIMITS[1][1]),
     (MECHANICAL_LIMITS[2][0],
-     MECHANICAL_LIMITS[2][1] + RESTING_LIMIT_PADDING),
+     MECHANICAL_LIMITS[2][1] + RESTING_ELBOW_LIMIT_PADDING),
     MECHANICAL_LIMITS[3],
     MECHANICAL_LIMITS[4],
 ]
@@ -729,10 +742,12 @@ ANGULAR_SPEED_RAMP_TIME = 1.0
 # elbow are softer than the stable-arm-6 profile because they still jittered.
 MOTOR_PROFILE_MODE = 1  # 0x6060: 1 = Profile Position
 MOTOR_PROFILE_ACCEL_RAD_S2 = (0.8, 0.2, 0.25)
-MOTOR_PROFILE_DECEL_RAD_S2 = (1.0, 0.3, 0.35)
+# Deceleration is kept higher than acceleration so a released controller
+# stops promptly while starts stay smooth.
+MOTOR_PROFILE_DECEL_RAD_S2 = (2.5, 1.0, 1.0)
 # CiA 402 hard ceilings (0x60C5 / 0x60C6), written opportunistically.
 MOTOR_MAX_ACCEL_RAD_S2 = (0.8, 0.25, 0.3)
-MOTOR_MAX_DECEL_RAD_S2 = (1.0, 0.35, 0.4)
+MOTOR_MAX_DECEL_RAD_S2 = (3.0, 1.2, 1.2)
 # Fraction of each motor's rated profile velocity.  The shoulder and elbow
 # are capped at 0.5 and 0.4 respectively (about 7.5 and 15 deg/s).
 MOTOR_PROFILE_VELOCITY_SCALE = (1.0, 0.5, 0.4)

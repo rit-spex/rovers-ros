@@ -67,10 +67,18 @@ def limit_speed_scale(position, goal, low, high):
 class SlewLimiter:
     """Acceleration-limited position follower for the safety write path."""
 
-    def __init__(self, max_vel, max_accel):
-        """Create a limiter with per-joint velocity and acceleration caps."""
+    def __init__(self, max_vel, max_accel, max_decel=None):
+        """Create a limiter with per-joint velocity and acceleration caps.
+
+        ``max_decel`` is an optional separate braking ceiling so a joint can
+        accelerate smoothly and still stop promptly when the operator
+        releases the controller.  It defaults to ``max_accel``.
+        """
         self.max_vel = [float(value) for value in max_vel]
         self.max_accel = [float(value) for value in max_accel]
+        self.max_decel = (
+            list(self.max_accel) if max_decel is None
+            else [float(value) for value in max_decel])
         self.count = len(self.max_vel)
         self.position = None
         # Per-joint command velocity [rad/s].
@@ -172,7 +180,8 @@ class SlewLimiter:
             vmax = min(self.max_vel[index], float(caps[index]))
             vmax *= limit_speed_scale(result[index], goal, low, high)
             accel = max(0.0, float(self.max_accel[index]))
-            if vmax <= 0.0 or accel <= 0.0:
+            decel = max(0.0, float(self.max_decel[index]))
+            if vmax <= 0.0 or accel <= 0.0 or decel <= 0.0:
                 # No safe motion is available for this joint.  Hold position.
                 self.velocity[index] = 0.0
                 continue
@@ -194,8 +203,9 @@ class SlewLimiter:
                     desired = 0.0
             else:
                 # A stationary target still needs a bounded stopping
-                # approach so the command lands on it.
-                stop_speed = math.sqrt(2.0 * accel * abs(error))
+                # approach so the command lands on it.  Braking uses the
+                # deceleration ceiling, which may be higher than accel.
+                stop_speed = math.sqrt(2.0 * decel * abs(error))
                 desired = math.copysign(min(vmax, stop_speed), error)
                 if (self.velocity[index] != 0.0
                         and math.copysign(1.0, error)
@@ -205,9 +215,13 @@ class SlewLimiter:
                     desired = 0.0
                     self.velocity[index] = 0.0
 
+            slowing = (
+                desired * self.velocity[index] < 0.0
+                or abs(desired) < abs(self.velocity[index]))
+            rate = decel if slowing else accel
             velocity = max(
-                self.velocity[index] - accel * dt,
-                min(self.velocity[index] + accel * dt, desired))
+                self.velocity[index] - rate * dt,
+                min(self.velocity[index] + rate * dt, desired))
             step = velocity * dt
             if abs(step) >= abs(error):
                 if target_moving and error * step < 0.0:
@@ -254,11 +268,11 @@ class SlewLimiter:
 
             low, high = limits[index]
             velocity = self.velocity[index]
-            accel = max(0.0, float(self.max_accel[index]))
-            if abs(velocity) <= accel * dt:
+            decel = max(0.0, float(self.max_decel[index]))
+            if abs(velocity) <= decel * dt:
                 velocity = 0.0
             else:
-                velocity -= math.copysign(accel * dt, velocity)
+                velocity -= math.copysign(decel * dt, velocity)
             result[index] = _clamp(
                 result[index] + velocity * dt, low, high)
             self.velocity[index] = velocity
