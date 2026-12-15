@@ -37,6 +37,7 @@ from helpers.arm_constants import (
     MOTOR_PROFILE_ACCEL_RAD_S2,
     MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
+    MOTOR_PROFILE_VELOCITY_SCALE,
 )
 from constants.CAN_constants import (
     CAN_MESSAGE_IDS,
@@ -473,16 +474,17 @@ class OpenCanHandler:
         writes, so the host never needs its own acceleration profile.
         """
         for motor_idx in JOINT_MESSAGE_IDS:
+            index = int(motor_idx)
             ticks = abs(ARM_MOTOR_PARAMS[motor_idx].ticks_per_rad)
             self.set_mode(motor_idx, MOTOR_PROFILE_MODE)
             self.set_profile_acceleration(
-                motor_idx, int(MOTOR_PROFILE_ACCEL_RAD_S2 * ticks))
+                motor_idx, int(MOTOR_PROFILE_ACCEL_RAD_S2[index] * ticks))
             self.set_profile_deceleration(
-                motor_idx, int(MOTOR_PROFILE_DECEL_RAD_S2 * ticks))
+                motor_idx, int(MOTOR_PROFILE_DECEL_RAD_S2[index] * ticks))
             self.set_max_acceleration(
-                motor_idx, int(MOTOR_MAX_ACCEL_RAD_S2 * ticks))
+                motor_idx, int(MOTOR_MAX_ACCEL_RAD_S2[index] * ticks))
             self.set_max_deceleration(
-                motor_idx, int(MOTOR_MAX_DECEL_RAD_S2 * ticks))
+                motor_idx, int(MOTOR_MAX_DECEL_RAD_S2[index] * ticks))
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.
@@ -507,8 +509,11 @@ class OpenCanHandler:
         # directly to a single TX mailbox, these enable and profile-velocity
         # writes would need SDO write-ack spacing.
         for motor_idx in JOINT_MESSAGE_IDS:
-            self.set_profile_velocity(
-                motor_idx, ARM_MOTOR_PARAMS[motor_idx].max_speed)
+            scale = MOTOR_PROFILE_VELOCITY_SCALE[int(motor_idx)]
+            velocity = max(
+                1, int(round(
+                    ARM_MOTOR_PARAMS[motor_idx].max_speed * scale)))
+            self.set_profile_velocity(motor_idx, velocity)
 
     # ------------------------------------------------------------------
     # Public API: read requests

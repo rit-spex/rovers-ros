@@ -11,6 +11,7 @@ from helpers.arm_constants import (
     MOTOR_PROFILE_ACCEL_RAD_S2,
     MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
+    MOTOR_PROFILE_VELOCITY_SCALE,
 )
 from arm_hardware.open_can_handler import OPEN_CAN, OpenCanHandler
 from constants.CAN_constants import CAN_MESSAGE_IDS, TEENSY_CAN_MESSAGES
@@ -385,12 +386,42 @@ def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
     params = ARM_MOTOR_PARAMS[ArmJoint.BASE]
     accel_frame = frames[1]
     assert accel_frame.signals["OPCODE_LSB"].value == 0x83
-    ticks = int(MOTOR_PROFILE_ACCEL_RAD_S2 * abs(params.ticks_per_rad))
+    ticks = int(
+        MOTOR_PROFILE_ACCEL_RAD_S2[int(ArmJoint.BASE)]
+        * abs(params.ticks_per_rad))
     assert _payload(accel_frame) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
 
     decel_frame = frames[2]
     assert decel_frame.signals["OPCODE_LSB"].value == 0x84
-    ticks = int(MOTOR_PROFILE_DECEL_RAD_S2 * abs(params.ticks_per_rad))
+    ticks = int(
+        MOTOR_PROFILE_DECEL_RAD_S2[int(ArmJoint.BASE)]
+        * abs(params.ticks_per_rad))
     assert _payload(decel_frame) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+
+def test_profile_tuning_is_per_joint_and_scales_velocity():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.configure_profiles()
+
+    index = int(ArmJoint.ELBOW)
+    params = ARM_MOTOR_PARAMS[ArmJoint.ELBOW]
+    elbow_frames = [
+        frame for frame in node.published
+        if frame.id == JOINT_MESSAGE_IDS[ArmJoint.ELBOW]]
+    accel = int(
+        MOTOR_PROFILE_ACCEL_RAD_S2[index] * abs(params.ticks_per_rad))
+    assert _payload(elbow_frames[1]) == [
+        (accel >> (8 * byte)) & 0xFF for byte in range(4)]
+
+    handler.set_enabled(True)
+    velocity_frames = [
+        frame for frame in node.published
+        if frame.id == JOINT_MESSAGE_IDS[ArmJoint.ELBOW]
+        and frame.signals["OPCODE_LSB"].value == 0x81]
+    velocity = int(round(
+        params.max_speed * MOTOR_PROFILE_VELOCITY_SCALE[index]))
+    assert _payload(velocity_frames[-1]) == [
+        (velocity >> (8 * byte)) & 0xFF for byte in range(4)]

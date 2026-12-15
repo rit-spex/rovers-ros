@@ -291,6 +291,7 @@ class CAN(Node):
             f"fatal={self.__fatal_total}, resets={self.__reset_count}, "
             f"last={last}")
         self.__report_publisher.publish(String(data=text))
+        self.get_logger().info(text)
         self.__window_start = now
         self.__window_errors = 0
         self.__window_classes = Counter()
