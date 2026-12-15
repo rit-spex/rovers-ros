@@ -736,6 +736,10 @@ MOTOR_MAX_DECEL_RAD_S2 = (1.0, 0.35, 0.4)
 # Fraction of each motor's rated profile velocity.  The shoulder and elbow
 # are capped at 0.5 and 0.4 respectively (about 7.5 and 15 deg/s).
 MOTOR_PROFILE_VELOCITY_SCALE = (1.0, 0.5, 0.4)
+# 0x6086 motion profile type: 0 = trapezoidal/linear ramp, 1 = sin^2
+# S-curve (jerk-limited) where the drive firmware supports it.  A drive that
+# does not implement 0x6086 ignores/aborts the write and stays linear.
+MOTOR_MOTION_PROFILE_TYPE = (1, 1, 1)
 
 
 def angle_limits(motor_idx: ArmJoint) -> tuple[float, float]:

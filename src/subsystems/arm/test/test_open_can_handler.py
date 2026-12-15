@@ -8,6 +8,7 @@ from helpers.arm_constants import (
     ArmJoint,
     ARM_MOTOR_PARAMS,
     JOINT_MESSAGE_IDS,
+    MOTOR_MOTION_PROFILE_TYPE,
     MOTOR_PROFILE_ACCEL_RAD_S2,
     MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
@@ -372,9 +373,9 @@ def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
     handler = OpenCanHandler(node)
     handler.configure_profiles()
 
-    # Mode, profile accel, profile decel, max accel, max decel per motor.
+    # Mode, profile accel, profile decel, max accel, max decel, profile type.
     frames = node.published
-    assert len(frames) == 5 * len(JOINT_MESSAGE_IDS)
+    assert len(frames) == 6 * len(JOINT_MESSAGE_IDS)
 
     mode_frame = frames[0]
     assert mode_frame.signals["OPCODE_LSB"].value == 0x60
@@ -399,6 +400,27 @@ def test_configure_profiles_writes_mode_and_ramps_for_each_motor():
         * abs(params.ticks_per_rad))
     assert _payload(decel_frame) == [
         (ticks >> (8 * byte)) & 0xFF for byte in range(4)]
+
+    type_frame = frames[5]
+    assert type_frame.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert type_frame.signals["OPCODE_LSB"].value == 0x86
+    assert type_frame.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(type_frame) == [
+        MOTOR_MOTION_PROFILE_TYPE[int(ArmJoint.BASE)], 0, 0, 0]
+
+
+def test_set_motion_profile_type_writes_0x6086():
+    node = _Node()
+    handler = OpenCanHandler(node)
+    handler.set_motion_profile_type(ArmJoint.ELBOW, 1)
+
+    message = node.sent
+    assert message.signals["MESSAGE_TYPE"].value == (
+        OPEN_CAN.MESSAGE_TYPE.WRITE_2)
+    assert message.signals["OPCODE_LSB"].value == 0x86
+    assert message.signals["OPCODE_MSB"].value == 0x60
+    assert _payload(message) == [1, 0, 0, 0]
 
 
 def test_profile_tuning_is_per_joint_and_scales_velocity():

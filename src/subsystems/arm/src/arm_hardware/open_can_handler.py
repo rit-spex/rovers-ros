@@ -34,6 +34,7 @@ from helpers.arm_constants import (
     MOTOR_FOR_MESSAGE,
     MOTOR_MAX_ACCEL_RAD_S2,
     MOTOR_MAX_DECEL_RAD_S2,
+    MOTOR_MOTION_PROFILE_TYPE,
     MOTOR_PROFILE_ACCEL_RAD_S2,
     MOTOR_PROFILE_DECEL_RAD_S2,
     MOTOR_PROFILE_MODE,
@@ -68,6 +69,7 @@ class _ObjectIndex(IntEnum):
     PROFILE_DECELERATION = 0x6084
     MAX_ACCELERATION = 0x60C5
     MAX_DECELERATION = 0x60C6
+    MOTION_PROFILE_TYPE = 0x6086
 
     @property
     def lsb(self) -> int:
@@ -102,6 +104,7 @@ class OPEN_CAN:
         SET_DECEL = 14         # profile deceleration (0x6084)
         SET_MAX_ACCEL = 15     # max acceleration (0x60C5)
         SET_MAX_DECEL = 16     # max deceleration (0x60C6)
+        SET_PROFILE_TYPE = 17  # motion profile type (0x6086)
 
     # CANopen SDO command specifier: byte 0 of the frame.
     #
@@ -176,6 +179,7 @@ class OPEN_CAN:
         ID.SET_DECEL: OBJECT.PROFILE_DECELERATION,
         ID.SET_MAX_ACCEL: OBJECT.MAX_ACCELERATION,
         ID.SET_MAX_DECEL: OBJECT.MAX_DECELERATION,
+        ID.SET_PROFILE_TYPE: OBJECT.MOTION_PROFILE_TYPE,
     }
 
     # SDO command specifier for each high-level operation.
@@ -197,6 +201,7 @@ class OPEN_CAN:
         ID.SET_DECEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_ACCEL: MESSAGE_TYPE.WRITE_4,
         ID.SET_MAX_DECEL: MESSAGE_TYPE.WRITE_4,
+        ID.SET_PROFILE_TYPE: MESSAGE_TYPE.WRITE_2,
     }
 
     # Number of payload bytes written for each write operation.
@@ -210,6 +215,7 @@ class OPEN_CAN:
         ID.SET_DECEL: 4,
         ID.SET_MAX_ACCEL: 4,
         ID.SET_MAX_DECEL: 4,
+        ID.SET_PROFILE_TYPE: 2,
     }
 
     READ_COMMANDS = frozenset({
@@ -464,8 +470,23 @@ class OpenCanHandler:
         self._send_command(
             message_id, int32(ticks_per_s2), OPEN_CAN.ID.SET_MAX_DECEL)
 
+    def set_motion_profile_type(
+            self, motor_idx: ArmJoint, profile_type: int) -> None:
+        """Write the 0x6086 motion profile type.
+
+        0 is the standard trapezoidal/linear ramp; 1 is the sin^2 S-curve on
+        firmware that supports it.  A drive that does not implement the
+        object answers with an SDO abort, which is harmless and leaves the
+        drive in its previous profile shape.
+        """
+        message_id = self._get_message_id(motor_idx)
+        if message_id is None:
+            return
+        self._send_command(
+            message_id, int(profile_type), OPEN_CAN.ID.SET_PROFILE_TYPE)
+
     def configure_profiles(self) -> None:
-        """Write mode and acceleration limits to every OpenCAN motor.
+        """Write mode, ramps, and motion profile type to every OpenCAN motor.
 
         Sent once per enable edge, before the controlword.  The values live
         in drive RAM and are re-applied on every enable, so no non-volatile
@@ -485,6 +506,8 @@ class OpenCanHandler:
                 motor_idx, int(MOTOR_MAX_ACCEL_RAD_S2[index] * ticks))
             self.set_max_deceleration(
                 motor_idx, int(MOTOR_MAX_DECEL_RAD_S2[index] * ticks))
+            self.set_motion_profile_type(
+                motor_idx, MOTOR_MOTION_PROFILE_TYPE[index])
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable every OpenCAN motor.
